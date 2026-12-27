@@ -180,7 +180,7 @@ def split_hindi_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
         if current_chunk:
             chunks.append(current_chunk)
 
-    return chunks
+    return [c for c in chunks if any(ch.isalnum() for ch in c)]
 
 
 def _normalize_audio(audio: Any) -> np.ndarray:
@@ -439,12 +439,17 @@ def _synthesize_streaming_sync(
                         raise JobCancelledError("Synthesis cancelled.")
 
                     logger.info("Chunk %d/%d (%d chars)", idx, len(chunks), len(chunk))
-                    raw_chunk_audio = state.indicf5_model(
-                        chunk,
-                        ref_audio_path=str(ref_24k_path),
-                        ref_text=ref_text,
-                    )
-                    norm_audio = _normalize_audio(raw_chunk_audio)
+                    try:
+                        raw_chunk_audio = state.indicf5_model(
+                            chunk,
+                            ref_audio_path=str(ref_24k_path),
+                            ref_text=ref_text,
+                        )
+                        norm_audio = _normalize_audio(raw_chunk_audio)
+                    except Exception as chunk_exc:
+                        logger.warning("Skipping chunk %d/%d due to synthesis error: %s", idx, len(chunks), chunk_exc)
+                        norm_audio = np.array([], dtype=np.float32)
+
                     if norm_audio.size > 0:
                         if written_chunks > 0:
                             wav_out.write(silence)
