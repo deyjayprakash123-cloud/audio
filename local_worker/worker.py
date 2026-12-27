@@ -248,11 +248,33 @@ def _run_ffmpeg(cmd: list[str]) -> None:
 
 
 def _transcribe_reference(whisper_model: WhisperModel, ref_wav_path: Path) -> str:
-    """Auto-transcribe the 24 kHz mono reference audio into ref_text."""
-    segments, _ = whisper_model.transcribe(str(ref_wav_path), language="hi", beam_size=5)
+    """Auto-transcribe the 24 kHz mono reference audio into ref_text without PyAV decode."""
+    ref_16k_path = ref_wav_path.with_name("ref_16k.wav")
+    try:
+        _run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(ref_wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                str(ref_16k_path),
+            ]
+        )
+        audio_16k, _ = sf.read(str(ref_16k_path), dtype="float32")
+        audio_16k = np.asarray(audio_16k, dtype=np.float32)
+        if audio_16k.ndim > 1:
+            audio_16k = audio_16k.mean(axis=-1)
+    finally:
+        ref_16k_path.unlink(missing_ok=True)
+
+    segments, _ = whisper_model.transcribe(audio_16k, language="hi", beam_size=5)
     transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
     if not transcript:
-        segments, _ = whisper_model.transcribe(str(ref_wav_path), beam_size=5)
+        segments, _ = whisper_model.transcribe(audio_16k, beam_size=5)
         transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
     return transcript
 
