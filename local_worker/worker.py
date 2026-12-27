@@ -66,7 +66,8 @@ INDICF5_REPO_ID = "ai4bharat/IndicF5"
 SAMPLE_RATE = 24000
 CHUNK_SILENCE_SAMPLES = 3600  # 0.15s at 24 kHz
 MAX_CHUNK_CHARS = 180
-MAX_REF_AUDIO_SECONDS = 15.0
+MAX_REF_AUDIO_SECONDS = float(os.getenv("MAX_REF_AUDIO_SECONDS", "8.0"))
+INDICF5_NFE_STEPS = int(os.getenv("INDICF5_NFE_STEPS", "16"))
 MAX_TXT_BYTES = 250 * 1024  # 250 KB (~30-60+ minutes of Hindi narration)
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_TELEGRAM_MP3_BYTES = 46 * 1024 * 1024  # Stay safely under Telegram's 50 MB Bot API limit
@@ -140,9 +141,9 @@ def _split_long_segment(segment: str, max_chars: int = MAX_CHUNK_CHARS) -> list[
 
 
 def split_hindi_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
-    """Split Hindi text on ।, ., ?, !, and newline into chunks <= max_chars."""
+    """Split Hindi text on ।, ., ?, !, and newline, packing short lines up to max_chars."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    chunks: list[str] = []
+    sentences: list[str] = []
 
     for raw_line in normalized.split("\n"):
         line = raw_line.strip()
@@ -150,35 +151,37 @@ def split_hindi_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
             continue
 
         parts = re.split(r"([।.?!]+)", line)
-        sentences: list[str] = []
         idx = 0
         while idx < len(parts):
             piece = parts[idx].strip()
             punct = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
             idx += 2
             combined = f"{piece}{punct}".strip()
-            if combined:
+            if combined and any(ch.isalnum() for ch in combined):
+                if combined[-1] not in "।.?!":
+                    combined = f"{combined}।"
                 sentences.append(combined)
 
-        current_chunk = ""
-        for sentence in sentences:
-            if len(sentence) > max_chars:
-                if current_chunk:
-                    chunks.append(current_chunk)
-                    current_chunk = ""
-                chunks.extend(_split_long_segment(sentence, max_chars=max_chars))
-                continue
+    chunks: list[str] = []
+    current_chunk = ""
+    for sentence in sentences:
+        if len(sentence) > max_chars:
+            if current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = ""
+            chunks.extend(_split_long_segment(sentence, max_chars=max_chars))
+            continue
 
-            candidate = f"{current_chunk} {sentence}".strip() if current_chunk else sentence
-            if len(candidate) <= max_chars:
-                current_chunk = candidate
-            else:
-                if current_chunk:
-                    chunks.append(current_chunk)
-                current_chunk = sentence
+        candidate = f"{current_chunk} {sentence}".strip() if current_chunk else sentence
+        if len(candidate) <= max_chars:
+            current_chunk = candidate
+        else:
+            if current_chunk:
+                chunks.append(current_chunk)
+            current_chunk = sentence
 
-        if current_chunk:
-            chunks.append(current_chunk)
+    if current_chunk:
+        chunks.append(current_chunk)
 
     return [c for c in chunks if any(ch.isalnum() for ch in c)]
 
@@ -419,12 +422,29 @@ def _synthesize_streaming_sync(
             job.total_chunks = len(chunks)
             job.status = "processing"
 
-        logger.info("Synthesizing %d chunk(s) on %s", len(chunks), state.device)
+        logger.info("Synthesizing %d chunk(s) on %s (nfe_step=%d)", len(chunks), state.device, INDICF5_NFE_STEPS)
         silence = np.zeros(CHUNK_SILENCE_SAMPLES, dtype=np.float32)
         total_samples_written = 0
         written_chunks = 0
         synth_start = time.perf_counter()
         last_callback_at = synth_start
+
+        # Fast path: preprocess ref audio/text once per job & use fp16 + configurable nfe_step
+        use_fast_f5 = hasattr(state.indicf5_model, "ema_model") and hasattr(state.indicf5_model, "vocoder")
+        prep_ref_audio = None
+        prep_ref_text = ref_text
+        f5_infer_process = None
+        if use_fast_f5:
+            try:
+                from f5_tts.infer.utils_infer import infer_process as _infer_process, preprocess_ref_audio_text
+
+                prep_ref_audio, prep_ref_text = preprocess_ref_audio_text(str(ref_24k_path), ref_text)
+                state.indicf5_model.ema_model.to(state.indicf5_model.device)
+                state.indicf5_model.vocoder.to(state.indicf5_model.device)
+                f5_infer_process = _infer_process
+            except Exception as prep_exc:
+                logger.warning("Fast F5 preprocess unavailable, falling back to model.forward: %s", prep_exc)
+                use_fast_f5 = False
 
         with sf.SoundFile(
             str(combined_wav_path),
@@ -440,11 +460,39 @@ def _synthesize_streaming_sync(
 
                     logger.info("Chunk %d/%d (%d chars)", idx, len(chunks), len(chunk))
                     try:
-                        raw_chunk_audio = state.indicf5_model(
-                            chunk,
-                            ref_audio_path=str(ref_24k_path),
-                            ref_text=ref_text,
-                        )
+                        if use_fast_f5 and f5_infer_process is not None:
+                            speed = getattr(getattr(state.indicf5_model, "config", None), "speed", 1.0)
+                            if state.device == "cuda":
+                                with torch.amp.autocast("cuda", dtype=torch.float16):
+                                    raw_chunk_audio, _, _ = f5_infer_process(
+                                        prep_ref_audio,
+                                        prep_ref_text,
+                                        chunk,
+                                        state.indicf5_model.ema_model,
+                                        state.indicf5_model.vocoder,
+                                        mel_spec_type="vocos",
+                                        nfe_step=INDICF5_NFE_STEPS,
+                                        speed=speed,
+                                        device=state.indicf5_model.device,
+                                    )
+                            else:
+                                raw_chunk_audio, _, _ = f5_infer_process(
+                                    prep_ref_audio,
+                                    prep_ref_text,
+                                    chunk,
+                                    state.indicf5_model.ema_model,
+                                    state.indicf5_model.vocoder,
+                                    mel_spec_type="vocos",
+                                    nfe_step=INDICF5_NFE_STEPS,
+                                    speed=speed,
+                                    device=state.indicf5_model.device,
+                                )
+                        else:
+                            raw_chunk_audio = state.indicf5_model(
+                                chunk,
+                                ref_audio_path=str(ref_24k_path),
+                                ref_text=ref_text,
+                            )
                         norm_audio = _normalize_audio(raw_chunk_audio)
                     except Exception as chunk_exc:
                         logger.warning("Skipping chunk %d/%d due to synthesis error: %s", idx, len(chunks), chunk_exc)

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+import edge_tts
 import httpx
 import tornado.web
 from dotenv import load_dotenv
@@ -39,6 +41,14 @@ JOB_SUBMIT_TIMEOUT_SECONDS = 60.0
 JOB_POLL_INTERVAL_SECONDS = 8.0
 PROGRESS_EDIT_INTERVAL_SECONDS = 20.0
 DEFAULT_ALLOWED_USER_IDS = "8445891484"
+DEFAULT_FAST_VOICE = "hi-IN-MadhurNeural"
+FAST_VOICES = {
+    "male": "hi-IN-MadhurNeural",
+    "madhur": "hi-IN-MadhurNeural",
+    "female": "hi-IN-SwaraNeural",
+    "swara": "hi-IN-SwaraNeural",
+}
+EDGE_TTS_MAX_CHARS = 3000
 
 SUPPORTED_AUDIO_EXTENSIONS = {
     ".wav",
@@ -89,6 +99,8 @@ USER_STATE: dict[int, dict[str, Optional[str]]] = {}
 CHAT_LOCKS: dict[int, asyncio.Lock] = {}
 # Active background jobs: chat_id -> (job_id, monitor_task)
 ACTIVE_JOBS: dict[int, tuple[str, asyncio.Task[None]]] = {}
+# Per-user preferred fast voice for /fast mode
+USER_FAST_VOICE: dict[int, str] = {}
 
 
 def _get_chat_lock(chat_id: int) -> asyncio.Lock:
@@ -491,6 +503,123 @@ async def _submit_job_and_monitor(
         _safe_unlink(ref_audio_path)
 
 
+def _split_for_edge_tts(text: str, max_chars: int = EDGE_TTS_MAX_CHARS) -> list[str]:
+    """Split long script on paragraph/sentence boundaries for fast edge-tts streaming."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+    chunks: list[str] = []
+    current = ""
+    for para in normalized.split("\n"):
+        line = para.strip()
+        if not line:
+            continue
+        if len(line) <= max_chars:
+            candidate = f"{current}\n{line}".strip() if current else line
+            if len(candidate) <= max_chars:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = line
+            continue
+
+        for sent in re.split(r"(?<=[।.?!])\s+", line):
+            sent = sent.strip()
+            if not sent:
+                continue
+            if len(sent) > max_chars:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                for i in range(0, len(sent), max_chars):
+                    chunks.append(sent[i : i + max_chars])
+                continue
+            candidate = f"{current} {sent}".strip() if current else sent
+            if len(candidate) <= max_chars:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = sent
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _generate_edge_tts_and_reply(
+    chat_id: int,
+    message,
+    status_msg,
+    txt_path: str,
+    voice: str,
+) -> None:
+    """Generate fast 24/7 Hindi MP3 directly on Render using edge-tts (~20-60s for 30 min)."""
+    out_mp3_path = str(_make_temp_path(".mp3"))
+    last_edit_at = time.monotonic()
+
+    try:
+        script_text = Path(txt_path).read_text(encoding="utf-8-sig")
+        chunks = _split_for_edge_tts(script_text)
+        if not chunks:
+            await _safe_edit(status_msg, "That `.txt` file has no readable text.")
+            return
+
+        total = len(chunks)
+        await _safe_edit(
+            status_msg,
+            f"Generating fast Hindi MP3 on Render ({voice})...\n0/{total} blocks complete.",
+        )
+
+        with open(out_mp3_path, "wb") as out_fh:
+            for idx, chunk in enumerate(chunks, start=1):
+                communicate = edge_tts.Communicate(chunk, voice)
+                async for item in communicate.stream():
+                    if item.get("type") == "audio" and item.get("data"):
+                        out_fh.write(item["data"])
+
+                now = time.monotonic()
+                if idx == total or (now - last_edit_at >= 12.0):
+                    pct = int((idx / total) * 100)
+                    await _safe_edit(
+                        status_msg,
+                        f"Generating fast Hindi MP3 on Render ({voice})...\n"
+                        f"Progress: {idx}/{total} blocks ({pct}%)",
+                    )
+                    last_edit_at = now
+
+        if not Path(out_mp3_path).exists() or Path(out_mp3_path).stat().st_size == 0:
+            await _safe_edit(status_msg, "Failed to generate audio with edge-tts. Please try again.")
+            return
+
+        await _safe_edit(status_msg, "Audio ready! Uploading MP3 to Telegram...")
+        with open(out_mp3_path, "rb") as mp3_fh:
+            await message.reply_audio(
+                audio=mp3_fh,
+                filename="hindi_fast.mp3",
+                title="Hindi Speech (Fast Mode)",
+                caption=f"Generated in fast mode ({voice}).",
+                read_timeout=300.0,
+                write_timeout=300.0,
+            )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except asyncio.CancelledError:
+        logger.info("Fast edge-tts job cancelled for chat_id=%s", chat_id)
+        raise
+    except Exception as exc:
+        logger.exception("edge-tts generation failed: %s", exc)
+        await _safe_edit(status_msg, f"Fast audio generation failed: {str(exc)[:250]}")
+    finally:
+        _safe_unlink(txt_path)
+        _safe_unlink(out_mp3_path)
+        current = ACTIVE_JOBS.get(chat_id)
+        if current and current[0].startswith("fast-"):
+            ACTIVE_JOBS.pop(chat_id, None)
+
+
 async def _register_upload_and_maybe_synthesize(
     update: Update,
     chat_id: int,
@@ -521,8 +650,12 @@ async def _register_upload_and_maybe_synthesize(
     if message is None:
         return
     if field == "txt_path":
+        active_voice = USER_FAST_VOICE.get(chat_id, DEFAULT_FAST_VOICE)
         await message.reply_text(
-            "Received your Hindi `.txt` script. Now please upload a 5–15 second reference voice/audio file (up to 10 MB)."
+            "Received your Hindi `.txt` script.\n\n"
+            "Choose what to do next:\n"
+            "• Upload a `5–15s` reference voice/audio file to clone your voice (`IndicF5`), OR\n"
+            f"• Send /fast to generate it in ~30s right now on Render (24/7, no PC needed, voice: `{active_voice}`)."
         )
     else:
         await message.reply_text(
@@ -542,14 +675,80 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         _clear_user_state(chat.id)
     await _cancel_active_job(chat.id)
 
+    active_voice = USER_FAST_VOICE.get(chat.id, DEFAULT_FAST_VOICE)
     await message.reply_text(
-        "Welcome to the Hindi Voice Cloning Bot!\n\n"
-        "Please upload these two files in any order:\n"
-        "1. A `.txt` file containing your Hindi script (non-empty, max 250 KB — supports 30+ min audio).\n"
-        "2. A 5–15 second reference voice message or audio file (max 10 MB).\n\n"
-        "Once both are uploaded, I will generate and send back your cloned Hindi MP3.\n"
+        "Welcome to the Hindi Voice Bot!\n\n"
+        "Two modes available:\n"
+        "1. **Fast 24/7 Mode (Render, ~30s for 30 min):** Upload a `.txt` script (max 250 KB) and send /fast.\n"
+        "   Switch fast voice anytime with `/voice male` or `/voice female` "
+        f"(current: `{active_voice}`).\n"
+        "2. **Voice Cloning Mode (Local RTX 3050):** Upload both a `.txt` script and a `5–15s` reference audio/voice file (in any order).\n\n"
         "Send /reset or /cancel anytime to clear pending files or stop an active job."
     )
+
+
+async def fast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _is_authorized(update):
+        return
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+
+    if context.args:
+        arg = context.args[0].strip().lower()
+        if arg in FAST_VOICES:
+            USER_FAST_VOICE[chat.id] = FAST_VOICES[arg]
+
+    async with _get_chat_lock(chat.id):
+        state = USER_STATE.get(chat.id)
+        txt_path = state.get("txt_path") if state else None
+        if not txt_path:
+            await message.reply_text("Please upload your `.txt` Hindi script first, then send /fast.")
+            return
+        ref_audio_path = state.get("ref_audio_path") if state else None
+        USER_STATE.pop(chat.id, None)
+        _safe_unlink(ref_audio_path)
+
+    await _cancel_active_job(chat.id)
+    voice = USER_FAST_VOICE.get(chat.id, DEFAULT_FAST_VOICE)
+    status_msg = await message.reply_text(f"Starting fast Hindi audio generation ({voice})...")
+    job_id = f"fast-{uuid.uuid4().hex[:8]}"
+    task = asyncio.create_task(
+        _generate_edge_tts_and_reply(
+            chat_id=chat.id,
+            message=message,
+            status_msg=status_msg,
+            txt_path=txt_path,
+            voice=voice,
+        )
+    )
+    ACTIVE_JOBS[chat.id] = (job_id, task)
+
+
+async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _is_authorized(update):
+        return
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+
+    if not context.args:
+        current = USER_FAST_VOICE.get(chat.id, DEFAULT_FAST_VOICE)
+        await message.reply_text(
+            f"Current fast voice: `{current}`\n"
+            "Use `/voice male` (`hi-IN-MadhurNeural`) or `/voice female` (`hi-IN-SwaraNeural`)."
+        )
+        return
+
+    choice = context.args[0].strip().lower()
+    if choice not in FAST_VOICES:
+        await message.reply_text("Unknown option. Use `/voice male` or `/voice female`.")
+        return
+
+    USER_FAST_VOICE[chat.id] = FAST_VOICES[choice]
+    await message.reply_text(f"Fast mode voice set to `{USER_FAST_VOICE[chat.id]}`.")
 
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -831,6 +1030,8 @@ async def main() -> None:
     ptb_app.add_handler(CommandHandler("start", start_command))
     ptb_app.add_handler(CommandHandler("reset", reset_command))
     ptb_app.add_handler(CommandHandler("cancel", cancel_command))
+    ptb_app.add_handler(CommandHandler("fast", fast_command))
+    ptb_app.add_handler(CommandHandler("voice", voice_command))
     ptb_app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     ptb_app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_or_audio_handler))
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_hint_handler))
