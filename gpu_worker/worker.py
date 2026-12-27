@@ -373,21 +373,6 @@ def _process_ephemeral_job_sync(job: EphemeralJob) -> None:
             f"Generating cloned Hindi MP3 on T4 GPU...\n0/{total} chunks (0%)",
         )
 
-        use_fast_f5 = hasattr(state.indicf5_model, "ema_model") and hasattr(state.indicf5_model, "vocoder")
-        prep_ref_audio = None
-        prep_ref_text = ref_text
-        f5_infer_process = None
-        if use_fast_f5:
-            try:
-                from f5_tts.infer.utils_infer import infer_process as _infer_process, preprocess_ref_audio_text
-
-                prep_ref_audio, prep_ref_text = preprocess_ref_audio_text(str(ref_24k_path), ref_text)
-                state.indicf5_model.ema_model.to(state.indicf5_model.device)
-                state.indicf5_model.vocoder.to(state.indicf5_model.device)
-                f5_infer_process = _infer_process
-            except Exception:
-                use_fast_f5 = False
-
         last_reported_decile = 0
         total_samples = 0
         active_models = state.models or [(state.indicf5_model, state.device)]
@@ -397,23 +382,7 @@ def _process_ephemeral_job_sync(job: EphemeralJob) -> None:
             if dev_str.startswith("cuda:") and torch.cuda.is_available():
                 torch.cuda.set_device(int(dev_str.split(":")[1]))
             with torch.inference_mode():
-                if use_fast_f5 and f5_infer_process is not None and hasattr(model_obj, "ema_model"):
-                    speed = getattr(getattr(model_obj, "config", None), "speed", 1.0)
-                    raw_audio, _, _ = f5_infer_process(
-                        prep_ref_audio,
-                        prep_ref_text,
-                        text_piece,
-                        model_obj.ema_model,
-                        model_obj.vocoder,
-                        mel_spec_type="vocos",
-                        nfe_step=INDICF5_NFE_STEPS,
-                        speed=speed,
-                        device=model_obj.device,
-                    )
-                    norm = _normalize_audio(raw_audio)
-                    if norm.size > 0:
-                        return norm
-                    logger.warning("Fast F5 returned silent audio on GPU %s; falling back to model().", dev_str)
+                # Official AI4Bharat/IndicF5 inference API (nfe_step=32, silence trim, -20 dBFS norm)
                 raw_audio = model_obj(
                     text_piece,
                     ref_audio_path=str(ref_24k_path),
