@@ -1,11 +1,11 @@
 import asyncio
+import base64
 import json
 import logging
 import os
-import secrets
+import re
 import signal
 import tempfile
-import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Optional
@@ -31,50 +31,37 @@ logging.basicConfig(
 )
 logger = logging.getLogger("render_bot")
 
+SARVAM_CLONE_URL = "https://api.sarvam.ai/voices/clone"
 MAX_TXT_CHARS = 35_000
-MAX_TXT_BYTES = 250 * 1024  # 250 KB (~30 min Hindi script)
-MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB
-JOB_SUBMIT_TIMEOUT_SECONDS = 60.0
-DEFAULT_ALLOWED_USER_IDS = "8445891484"
+MAX_TXT_BYTES = 250 * 1024  # 250 KB (~30+ min script)
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB (Sarvam inline ref_audio limit)
+MAX_CHUNK_CHARS = 900  # Sarvam /voices/clone max is 1,000 chars per request
+MAX_TELEGRAM_MP3_BYTES = 46 * 1024 * 1024
+SARVAM_CONCURRENCY = int(os.getenv("SARVAM_CONCURRENCY", "3"))
+SARVAM_LANGUAGE_CODE = os.getenv("SARVAM_LANGUAGE_CODE", "hi-IN").strip() or "hi-IN"
 
 SUPPORTED_AUDIO_EXTENSIONS = {
-    ".wav",
-    ".mp3",
-    ".mpeg",
-    ".mpga",
-    ".mp4",
     ".ogg",
     ".oga",
+    ".mp3",
+    ".wav",
     ".m4a",
-    ".flac",
     ".aac",
+    ".flac",
     ".opus",
-    ".amr",
-    ".3gp",
-    ".wma",
     ".webm",
 }
-
 MIME_TO_EXTENSION = {
     "audio/ogg": ".ogg",
     "audio/opus": ".opus",
     "audio/mpeg": ".mp3",
     "audio/mp3": ".mp3",
-    "audio/mpga": ".mpga",
-    "video/mpeg": ".mpeg",
     "audio/wav": ".wav",
     "audio/x-wav": ".wav",
-    "audio/wave": ".wav",
     "audio/mp4": ".m4a",
-    "video/mp4": ".mp4",
-    "audio/m4a": ".m4a",
     "audio/x-m4a": ".m4a",
-    "audio/flac": ".flac",
     "audio/aac": ".aac",
-    "audio/amr": ".amr",
-    "audio/3gpp": ".3gp",
-    "video/3gpp": ".3gp",
-    "audio/x-ms-wma": ".wma",
+    "audio/flac": ".flac",
     "audio/webm": ".webm",
 }
 
@@ -83,13 +70,8 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # Ephemeral per-user session state: chat_id -> {"default_voice_set": bool, "ref_audio_path": str}
 user_sessions: dict[int, dict[str, Any]] = {}
-PENDING_JOBS: dict[int, dict[str, Any]] = {}
 CHAT_LOCKS: dict[int, asyncio.Lock] = {}
-PTB_APP_REF: Optional[Application] = None
-LAST_KAGGLE_WAKE_AT: float = 0.0
-KAGGLE_NOTEBOOK_RAW_URL = (
-    "https://raw.githubusercontent.com/deyjayprakash123-cloud/audio/main/gpu_worker/kaggle_t4_worker.ipynb"
-)
+ACTIVE_SYNTH_TASKS: dict[int, asyncio.Task[Any]] = {}
 
 
 def _get_chat_lock(chat_id: int) -> asyncio.Lock:
@@ -110,12 +92,11 @@ def _safe_unlink(path: Optional[str | Path]) -> None:
 
 
 def _wipe_user_files_and_session(chat_id: int) -> None:
-    """Delete /tmp/{chat_id}_default_ref* and /tmp/{chat_id}_script.txt and clear session."""
+    """Delete all temporary reference audio, script, and output MP3 files for chat_id."""
     user_sessions.pop(chat_id, None)
-    PENDING_JOBS.pop(chat_id, None)
-    for ref_file in TMP_DIR.glob(f"{chat_id}_default_ref*"):
-        _safe_unlink(ref_file)
-    _safe_unlink(TMP_DIR / f"{chat_id}_script.txt")
+    for pattern in (f"{chat_id}_default_ref*", f"{chat_id}_script*", f"{chat_id}_output*"):
+        for f in TMP_DIR.glob(pattern):
+            _safe_unlink(f)
 
 
 def _resolve_audio_extension(file_name: Optional[str], mime_type: Optional[str], default: str = ".ogg") -> str:
@@ -130,51 +111,270 @@ def _resolve_audio_extension(file_name: Optional[str], mime_type: Optional[str],
     return default
 
 
-def _get_allowed_user_ids() -> Optional[set[int]]:
-    raw = os.getenv("ALLOWED_USER_IDS", DEFAULT_ALLOWED_USER_IDS).strip()
-    if not raw or raw == "*" or raw.lower() == "all":
-        return None
-    allowed: set[int] = set()
+def _allowed_user_ids() -> set[int]:
+    raw = os.getenv("ALLOWED_USER_IDS", "").strip()
+    if not raw:
+        return set()
+    ids: set[int] = set()
     for part in raw.split(","):
-        token = part.strip()
-        if token.lstrip("-").isdigit():
-            allowed.add(int(token))
-    return allowed
+        part = part.strip()
+        if part:
+            try:
+                ids.add(int(part))
+            except ValueError:
+                logger.warning("Ignoring invalid ALLOWED_USER_IDS entry: %s", part)
+    return ids
 
 
 async def _is_authorized(update: Update) -> bool:
-    allowed = _get_allowed_user_ids()
-    if allowed is None:
+    allowed = _allowed_user_ids()
+    if not allowed:
         return True
     user = update.effective_user
     chat = update.effective_chat
-    user_id = user.id if user else None
-    chat_id = chat.id if chat else None
-    if (user_id in allowed) or (chat_id in allowed):
+    if (user and user.id in allowed) or (chat and chat.id in allowed):
         return True
-    logger.warning("Blocked unauthorized access from user_id=%s chat_id=%s", user_id, chat_id)
-    if update.effective_message is not None:
+    if update.effective_message:
         await update.effective_message.reply_text("Unauthorized. This bot is restricted to its owner.")
     return False
 
 
-ACTIVE_WORKER_URL: str = ""
+def _split_long_segment(segment: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+    words = segment.split()
+    if not words:
+        return []
+    chunks: list[str] = []
+    current = ""
+    for word in words:
+        if len(word) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(word), max_chars):
+                chunks.append(word[i : i + max_chars])
+            continue
+        candidate = f"{current} {word}".strip() if current else word
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = word
+    if current:
+        chunks.append(current)
+    return chunks
 
 
-def _get_worker_config() -> tuple[str, str]:
-    worker_url = (ACTIVE_WORKER_URL or os.getenv("TTS_WORKER_URL", "")).strip().rstrip("/")
-    api_key = os.getenv("WORKER_API_KEY", "").strip()
-    return worker_url, api_key
+def split_text_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+    """Split Hindi/Hinglish/English text into <=900-char sentence chunks for Sarvam /voices/clone."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+
+    paragraphs = re.split(r"\n{2,}", normalized)
+    chunks: list[str] = []
+
+    for para in paragraphs:
+        para_clean = " ".join(line.strip() for line in para.splitlines() if line.strip())
+        if not para_clean:
+            continue
+
+        parts = re.split(r"([।.?!]+)", para_clean)
+        sentences: list[str] = []
+        idx = 0
+        while idx < len(parts):
+            piece = parts[idx].strip()
+            punct = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
+            idx += 2
+            combined = f"{piece}{punct}".strip()
+            if combined and any(ch.isalnum() for ch in combined):
+                sentences.append(combined)
+
+        current = ""
+        for sent in sentences:
+            if len(sent) > max_chars:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.extend(_split_long_segment(sent, max_chars=max_chars))
+                continue
+            candidate = f"{current} {sent}".strip() if current else sent
+            if len(candidate) <= max_chars:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = sent
+        if current:
+            chunks.append(current)
+
+    return chunks
 
 
-def _get_callback_url() -> str:
-    raw_url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
-    if not raw_url:
-        return ""
-    parsed = urlparse(raw_url)
-    if not parsed.scheme or not parsed.netloc:
-        return ""
-    return f"{parsed.scheme}://{parsed.netloc}/job-complete"
+async def _sarvam_clone_chunk(
+    client: httpx.AsyncClient,
+    api_key: str,
+    ref_bytes: bytes,
+    ref_filename: str,
+    ref_mime: str,
+    text_chunk: str,
+) -> bytes:
+    """Call Sarvam AI POST /voices/clone for one chunk and return raw MP3 bytes."""
+    last_error = ""
+    for attempt in range(3):
+        resp = await client.post(
+            SARVAM_CLONE_URL,
+            headers={"api-subscription-key": api_key},
+            data={
+                "text": text_chunk,
+                "language_code": SARVAM_LANGUAGE_CODE,
+                "output_audio_codec": "mp3",
+            },
+            files={"ref_audio": (ref_filename, ref_bytes, ref_mime)},
+        )
+        if resp.status_code == HTTPStatus.OK:
+            payload = resp.json()
+            audio_b64 = payload.get("audio_b64")
+            if not audio_b64:
+                raise RuntimeError("Sarvam AI returned empty audio_b64.")
+            return base64.b64decode(audio_b64)
+
+        last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            await asyncio.sleep(1.5 * (attempt + 1))
+            continue
+        raise RuntimeError(f"Sarvam AI error ({last_error})")
+    raise RuntimeError(f"Sarvam AI failed after retries ({last_error})")
+
+
+async def _synthesize_and_send(
+    bot: Any,
+    chat_id: int,
+    status_msg_id: int,
+    script_text: str,
+    ref_audio_path: Path,
+    api_key: str,
+) -> None:
+    chunks = split_text_chunks(script_text, max_chars=MAX_CHUNK_CHARS)
+    if not chunks:
+        await bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text="Script has no speakable text.")
+        return
+
+    ref_bytes = ref_audio_path.read_bytes()
+    ref_ext = ref_audio_path.suffix.lower() or ".wav"
+    ref_mime = next((m for m, e in MIME_TO_EXTENSION.items() if e == ref_ext), "application/octet-stream")
+    total = len(chunks)
+
+    out_parts: list[Path] = []
+    part_idx = 1
+    current_part = TMP_DIR / f"{chat_id}_output_part_{part_idx:03d}.mp3"
+    out_parts.append(current_part)
+
+    try:
+        sem = asyncio.Semaphore(max(1, SARVAM_CONCURRENCY))
+        timeout = httpx.Timeout(90.0)
+        results: dict[int, bytes] = {}
+        next_to_write = 0
+        done_count = 0
+        last_decile = 0
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async def _worker(idx: int, chunk_text: str) -> tuple[int, bytes]:
+                async with sem:
+                    mp3_bytes = await _sarvam_clone_chunk(
+                        client,
+                        api_key,
+                        ref_bytes,
+                        ref_audio_path.name,
+                        ref_mime,
+                        chunk_text,
+                    )
+                    return idx, mp3_bytes
+
+            tasks = [asyncio.create_task(_worker(i, c)) for i, c in enumerate(chunks)]
+            out_fh = open(current_part, "wb")
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    idx, mp3_bytes = await fut
+                    results[idx] = mp3_bytes
+                    done_count += 1
+
+                    while next_to_write in results:
+                        chunk_mp3 = results.pop(next_to_write)
+                        if out_fh.tell() > 0 and (out_fh.tell() + len(chunk_mp3)) > MAX_TELEGRAM_MP3_BYTES:
+                            out_fh.close()
+                            part_idx += 1
+                            current_part = TMP_DIR / f"{chat_id}_output_part_{part_idx:03d}.mp3"
+                            out_parts.append(current_part)
+                            out_fh = open(current_part, "wb")
+                        out_fh.write(chunk_mp3)
+                        next_to_write += 1
+
+                    pct = int((done_count / total) * 100)
+                    decile = pct // 10
+                    if decile > last_decile and done_count < total:
+                        last_decile = decile
+                        try:
+                            await bot.edit_message_text(
+                                chat_id=chat_id,
+                                message_id=status_msg_id,
+                                text=f"Cloning voice via Sarvam AI...\nProgress: {done_count}/{total} chunks ({pct}%)",
+                            )
+                        except Exception:
+                            pass
+            finally:
+                out_fh.close()
+
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            text="Synthesized 100%! Sending your cloned MP3...",
+        )
+
+        for p_num, mp3_path in enumerate(out_parts, start=1):
+            label = (
+                f"Sarvam Cloned Voice (Part {p_num}/{len(out_parts)})"
+                if len(out_parts) > 1
+                else "Sarvam Cloned Voice"
+            )
+            with open(mp3_path, "rb") as audio_fh:
+                await bot.send_audio(
+                    chat_id=chat_id,
+                    audio=audio_fh,
+                    filename="cloned_voice.mp3" if len(out_parts) == 1 else f"cloned_voice_part_{p_num}.mp3",
+                    title=label,
+                    caption=label,
+                )
+
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+        except Exception:
+            pass
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "Done! Your temporary reference voice has been wiped and your session has been reset. "
+                "Send a new reference voice + `.txt` anytime!"
+            ),
+        )
+    except asyncio.CancelledError:
+        await bot.send_message(chat_id=chat_id, text="Voice cloning cancelled. Your temporary voice was wiped.")
+        raise
+    except Exception as exc:
+        logger.exception("Sarvam voice cloning failed for chat_id=%s: %s", chat_id, exc)
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg_id,
+                text=f"Voice cloning failed: {str(exc)[:250]}\n\nYour temporary voice was wiped. Please try again.",
+            )
+        except Exception:
+            pass
+    finally:
+        ACTIVE_SYNTH_TASKS.pop(chat_id, None)
+        async with _get_chat_lock(chat_id):
+            _wipe_user_files_and_session(chat_id)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -189,11 +389,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         _wipe_user_files_and_session(chat.id)
 
     await message.reply_text(
-        "Welcome to the Ephemeral Hindi Voice Cloning Bot!\n\n"
-        "1. First, send a `5–15s` reference voice message or audio file (max 10 MB) to set it as your temporary default voice.\n"
-        "2. Then send your `.txt` Hindi script (up to `35,000` characters / ~30 min audio).\n\n"
-        "The Kaggle T4 GPU worker will generate and send your MP3 directly, and your reference audio will be wiped from Render right after delivery.\n"
-        "Send /reset anytime to clear your current default voice."
+        "Welcome to the **Sarvam AI Voice Cloning Bot** (24/7 Cloud)!\n\n"
+        "How it works:\n"
+        "1. Upload a **5–60 second reference voice/audio** (max 10 MB) to set your temporary default voice.\n"
+        "2. Upload a **`.txt` script** (Hindi, Hinglish, English, or numbers — up to 35,000 characters / ~30 min).\n\n"
+        "As soon as your cloned MP3 is delivered, your reference voice is automatically deleted.\n"
+        "Send /reset anytime to clear or cancel."
     )
 
 
@@ -205,18 +406,20 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if chat is None or message is None:
         return
 
+    task = ACTIVE_SYNTH_TASKS.get(chat.id)
+    if task and not task.done():
+        task.cancel()
+
     async with _get_chat_lock(chat.id):
         _wipe_user_files_and_session(chat.id)
 
-    await message.reply_text(
-        "Temporary default voice and pending files wiped. Send a new `5–15s` reference voice/audio file to start."
-    )
+    await message.reply_text("Session reset and temporary reference voice wiped. Upload a new reference audio anytime.")
 
 
 async def _handle_audio_upload(
     update: Update,
     chat_id: int,
-    media,
+    tg_file_obj: Any,
     file_name: Optional[str],
     mime_type: Optional[str],
 ) -> None:
@@ -224,28 +427,26 @@ async def _handle_audio_upload(
     if message is None:
         return
 
-    if media.file_size is not None:
-        if media.file_size == 0:
-            await message.reply_text("That audio file is empty. Please upload a valid 5–15 second voice clip.")
-            return
-        if media.file_size > MAX_AUDIO_BYTES:
-            await message.reply_text("The audio file exceeds the 10 MB limit. Please upload a smaller clip.")
-            return
+    if tg_file_obj.file_size is not None and tg_file_obj.file_size > MAX_AUDIO_BYTES:
+        await message.reply_text("Reference audio exceeds the 10 MB limit. Please upload a 5–60 second clip.")
+        return
 
-    ext = _resolve_audio_extension(file_name, mime_type)
-    ref_path = TMP_DIR / f"{chat_id}_default_ref{ext}"
-
+    ext = _resolve_audio_extension(file_name, mime_type, default=".ogg")
     async with _get_chat_lock(chat_id):
         for old_ref in TMP_DIR.glob(f"{chat_id}_default_ref*"):
             _safe_unlink(old_ref)
-        try:
-            tg_file = await media.get_file()
-            await tg_file.download_to_drive(custom_path=ref_path)
 
-            size_bytes = ref_path.stat().st_size
-            if size_bytes == 0 or size_bytes > MAX_AUDIO_BYTES:
+        ref_path = TMP_DIR / f"{chat_id}_default_ref{ext}"
+        try:
+            tg_file = await tg_file_obj.get_file()
+            await tg_file.download_to_drive(custom_path=str(ref_path))
+            if not ref_path.exists() or ref_path.stat().st_size == 0:
                 _safe_unlink(ref_path)
-                await message.reply_text("Audio file must be non-empty and under 10 MB.")
+                await message.reply_text("Uploaded reference audio is empty. Please try again.")
+                return
+            if ref_path.stat().st_size > MAX_AUDIO_BYTES:
+                _safe_unlink(ref_path)
+                await message.reply_text("Reference audio exceeds the 10 MB limit. Please upload a 5–60 second clip.")
                 return
         except Exception as exc:
             _safe_unlink(ref_path)
@@ -260,185 +461,25 @@ async def _handle_audio_upload(
 
     await message.reply_text(
         "Default voice set! This voice is active until your next audio output completes.\n"
-        "Now upload your `.txt` Hindi script (up to 35,000 characters)."
+        "Now upload your `.txt` script (Hindi, Hinglish, or English — up to 35,000 characters)."
     )
 
 
-def _has_kaggle_wake_config() -> bool:
-    return bool(
-        os.getenv("KAGGLE_USERNAME", "").strip()
-        and os.getenv("KAGGLE_KEY", "").strip()
-        and os.getenv("KAGGLE_KERNEL_SLUG", "").strip()
-    )
-
-
-async def _trigger_kaggle_wake() -> tuple[bool, str]:
-    """Push/run the private Kaggle notebook via Kaggle REST API when the worker is asleep."""
-    global LAST_KAGGLE_WAKE_AT
-    now = time.monotonic()
-    if now - LAST_KAGGLE_WAKE_AT < 90.0:
-        return True, "Kaggle wake already triggered recently."
-
-    k_user = os.getenv("KAGGLE_USERNAME", "").strip()
-    k_key = os.getenv("KAGGLE_KEY", "").strip()
-    k_slug = os.getenv("KAGGLE_KERNEL_SLUG", "").strip()
-    _, worker_api_key = _get_worker_config()
-    hf_token = os.getenv("HF_TOKEN", "").strip()
-    if not (k_user and k_key and k_slug):
-        return False, "Kaggle auto-wake env vars not configured."
-
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            nb_resp = await client.get(KAGGLE_NOTEBOOK_RAW_URL)
-            if nb_resp.status_code != HTTPStatus.OK:
-                return False, f"Failed to fetch notebook template (HTTP {nb_resp.status_code})."
-            nb_json = nb_resp.json()
-
-            # Inject runtime credentials into Cell 2 of the private kernel push payload
-            # so the committed run works even if Kaggle Secrets are not attached.
-            cells = nb_json.get("cells", [])
-            if len(cells) >= 3:
-                cells[2]["source"] = [
-                    "import os\n",
-                    f"os.environ['WORKER_API_KEY'] = {json.dumps(worker_api_key)}\n",
-                    f"os.environ['HF_TOKEN'] = {json.dumps(hf_token)}\n" if hf_token else "",
-                    "os.environ.setdefault('WHISPER_MODEL_SIZE', 'tiny')\n",
-                    "print('Configured:', bool(os.environ.get('WORKER_API_KEY')))\n",
-                ]
-
-            push_payload = {
-                "slug": k_slug,
-                "newTitle": k_slug.split("/")[-1],
-                "text": json.dumps(nb_json),
-                "language": "python",
-                "kernelType": "notebook",
-                "isPrivate": True,
-                "enableGpu": True,
-                "enableInternet": True,
-            }
-            push_resp = await client.post(
-                "https://www.kaggle.com/api/v1/kernels/push",
-                auth=(k_user, k_key),
-                json=push_payload,
-            )
-            if push_resp.status_code not in (HTTPStatus.OK, HTTPStatus.CREATED):
-                logger.error("Kaggle kernels/push failed (%s): %s", push_resp.status_code, push_resp.text[:300])
-                return False, f"Kaggle API returned HTTP {push_resp.status_code}."
-
-            LAST_KAGGLE_WAKE_AT = now
-            logger.info("Triggered Kaggle GPU wake for %s: %s", k_slug, push_resp.text[:200])
-            return True, "Triggered Kaggle wake."
-    except Exception as exc:
-        logger.exception("Failed to trigger Kaggle wake: %s", exc)
-        return False, str(exc)
-
-
-async def _post_job_to_worker(
-    worker_url: str,
-    api_key: str,
-    bot_token: str,
-    callback_url: str,
-    chat_id: int,
-    status_msg_id: int,
-    script_path: Path,
-    ref_audio_path: Path,
-) -> tuple[bool, bool, str]:
-    """Returns (ok, worker_unreachable, message)."""
-    try:
-        timeout = httpx.Timeout(JOB_SUBMIT_TIMEOUT_SECONDS)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            with open(script_path, "rb") as txt_fh, open(ref_audio_path, "rb") as ref_fh:
-                files = {
-                    "script_file": (script_path.name, txt_fh, "text/plain; charset=utf-8"),
-                    "ref_audio": (ref_audio_path.name, ref_fh, "application/octet-stream"),
-                }
-                data = {
-                    "chat_id": str(chat_id),
-                    "status_msg_id": str(status_msg_id),
-                    "bot_token": bot_token,
-                    "callback_url": callback_url,
-                }
-                resp = await client.post(
-                    f"{worker_url}/jobs",
-                    files=files,
-                    data=data,
-                    headers={"X-API-Key": api_key},
-                )
-
-        if resp.status_code in (HTTPStatus.OK, HTTPStatus.ACCEPTED):
-            payload = resp.json()
-            total_chunks = payload.get("total_chunks", "?")
-            return (
-                True,
-                False,
-                f"Queued on Kaggle T4 GPU ({total_chunks} chunks).\n"
-                "Progress will update every 10%, and your MP3 will arrive here directly!",
-            )
-
-        err_body = resp.text
-        logger.error("Worker /jobs returned HTTP %s: %s", resp.status_code, err_body[:400])
-        if resp.status_code in (
-            HTTPStatus.NOT_FOUND,
-            HTTPStatus.BAD_GATEWAY,
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            HTTPStatus.GATEWAY_TIMEOUT,
-            530,
-        ):
-            return False, True, "Kaggle T4 GPU worker is offline."
-        return False, False, f"Worker rejected job (HTTP {resp.status_code}): {err_body[:250]}"
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        return False, True, "Could not reach the Kaggle T4 GPU worker."
-    except httpx.HTTPError as exc:
-        logger.exception("HTTP error submitting job: %s", exc)
-        return False, True, "Network error while contacting the GPU worker."
-
-
-async def _dispatch_pending_jobs() -> None:
-    """Called when Kaggle registers via /register-worker to flush any queued Telegram jobs."""
-    worker_url, api_key = _get_worker_config()
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    callback_url = _get_callback_url()
-    if not worker_url or not api_key or not bot_token or PTB_APP_REF is None:
-        return
-
-    for chat_id in list(PENDING_JOBS.keys()):
-        job_info = PENDING_JOBS.pop(chat_id, None)
-        if not job_info:
-            continue
-        script_path = Path(job_info["script_path"])
-        ref_audio_path = Path(job_info["ref_audio_path"])
-        status_msg_id = int(job_info["status_msg_id"])
-        if not script_path.exists() or not ref_audio_path.exists():
-            continue
-
-        try:
-            ok, _unreachable, msg = await _post_job_to_worker(
-                worker_url,
-                api_key,
-                bot_token,
-                callback_url,
-                chat_id,
-                status_msg_id,
-                script_path,
-                ref_audio_path,
-            )
-            await PTB_APP_REF.bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=msg)
-        except Exception as exc:
-            logger.warning("Failed dispatching queued job for chat_id=%s: %s", chat_id, exc)
-        finally:
-            _safe_unlink(script_path)
-
-
-async def _handle_txt_upload(update: Update, chat_id: int, doc) -> None:
+async def _handle_txt_upload(update: Update, chat_id: int, doc: Any) -> None:
     message = update.effective_message
     if message is None:
+        return
+
+    if chat_id in ACTIVE_SYNTH_TASKS and not ACTIVE_SYNTH_TASKS[chat_id].done():
+        await message.reply_text("A voice cloning job is already running for you. Send /reset to cancel it.")
         return
 
     async with _get_chat_lock(chat_id):
         session = user_sessions.get(chat_id)
         if not session or not session.get("default_voice_set"):
             await message.reply_text(
-                "No default voice is set yet. Please upload a `5–15s` reference audio or voice message first."
+                "No default voice set yet!\n"
+                "Please upload a **5–60 second reference audio/voice file** first."
             )
             return
         ref_audio_path = str(session.get("ref_audio_path") or "")
@@ -451,7 +492,7 @@ async def _handle_txt_upload(update: Update, chat_id: int, doc) -> None:
 
     if doc.file_size is not None:
         if doc.file_size == 0:
-            await message.reply_text("That `.txt` file is empty. Please upload a non-empty Hindi script.")
+            await message.reply_text("That `.txt` file is empty. Please upload a non-empty script.")
             return
         if doc.file_size > MAX_TXT_BYTES:
             await message.reply_text("The `.txt` file exceeds 250 KB. Please upload a smaller script.")
@@ -460,85 +501,45 @@ async def _handle_txt_upload(update: Update, chat_id: int, doc) -> None:
     script_path = TMP_DIR / f"{chat_id}_script.txt"
     try:
         tg_file = await doc.get_file()
-        await tg_file.download_to_drive(custom_path=script_path)
-        content = script_path.read_text(encoding="utf-8-sig")
-        stripped = content.strip()
-        if not stripped:
-            _safe_unlink(script_path)
-            await message.reply_text("That `.txt` file is empty. Please upload a non-empty Hindi script.")
+        await tg_file.download_to_drive(custom_path=str(script_path))
+        text = script_path.read_text(encoding="utf-8-sig").strip()
+        if not text:
+            await message.reply_text("That `.txt` file is empty. Please upload a non-empty script.")
             return
-        if len(stripped) > MAX_TXT_CHARS:
-            _safe_unlink(script_path)
+        if len(text) > MAX_TXT_CHARS:
             await message.reply_text(
-                f"Script has {len(stripped):,} characters (max {MAX_TXT_CHARS:,} characters for ~30 min audio)."
+                f"Your script has {len(text):,} characters (max {MAX_TXT_CHARS:,}). Please shorten it."
             )
             return
     except UnicodeDecodeError:
-        _safe_unlink(script_path)
-        await message.reply_text("Could not read `.txt` as UTF-8 text. Please save it with UTF-8 encoding.")
+        await message.reply_text("Could not read `.txt` as UTF-8. Please save it as UTF-8 and re-upload.")
         return
     except Exception as exc:
-        _safe_unlink(script_path)
         logger.exception("Failed to download .txt script: %s", exc)
         await message.reply_text("Failed to download your `.txt` file. Please try again.")
         return
-
-    worker_url, api_key = _get_worker_config()
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if not api_key or not bot_token:
+    finally:
         _safe_unlink(script_path)
-        await message.reply_text("Bot configuration error: WORKER_API_KEY or TELEGRAM_BOT_TOKEN is not set.")
+
+    api_key = os.getenv("SARVAM_API_KEY", "").strip()
+    if not api_key:
+        await message.reply_text("Bot configuration error: SARVAM_API_KEY is not set.")
         return
 
-    status_msg = await message.reply_text("Submitting job to Kaggle T4 GPU worker...")
-    callback_url = _get_callback_url()
+    chunks = split_text_chunks(text, max_chars=MAX_CHUNK_CHARS)
+    status_msg = await message.reply_text(f"Cloning voice via Sarvam AI...\n0/{len(chunks)} chunks (0%)")
 
-    ok = False
-    unreachable = not bool(worker_url)
-    msg = ""
-    if worker_url:
-        ok, unreachable, msg = await _post_job_to_worker(
-            worker_url,
-            api_key,
-            bot_token,
-            callback_url,
+    task = asyncio.create_task(
+        _synthesize_and_send(
+            message.get_bot(),
             chat_id,
             status_msg.message_id,
-            script_path,
+            text,
             Path(ref_audio_path),
+            api_key,
         )
-
-    if ok:
-        _safe_unlink(script_path)
-        await status_msg.edit_text(msg)
-        return
-
-    if unreachable and _has_kaggle_wake_config():
-        PENDING_JOBS[chat_id] = {
-            "script_path": str(script_path),
-            "ref_audio_path": str(ref_audio_path),
-            "status_msg_id": status_msg.message_id,
-        }
-        woke, wake_detail = await _trigger_kaggle_wake()
-        if woke:
-            await status_msg.edit_text(
-                "Kaggle T4 GPU is waking up (~2–3 min)...\n"
-                "Your job is queued and will start automatically as soon as the GPU is ready!"
-            )
-            return
-        PENDING_JOBS.pop(chat_id, None)
-        _safe_unlink(script_path)
-        await status_msg.edit_text(f"Failed to wake Kaggle GPU: {wake_detail}")
-        return
-
-    _safe_unlink(script_path)
-    if unreachable:
-        await status_msg.edit_text(
-            "Kaggle T4 GPU worker is offline right now. "
-            "Your default voice is still saved—start the Kaggle worker and re-upload your `.txt`."
-        )
-    else:
-        await status_msg.edit_text(msg)
+    )
+    ACTIVE_SYNTH_TASKS[chat_id] = task
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -566,8 +567,8 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     await message.reply_text(
-        "Unsupported file type. Send a `5–15s` reference audio/voice file (max 10 MB) "
-        "followed by a `.txt` Hindi script (up to 35,000 chars)."
+        "Unsupported file type. Send a `5–60s` reference audio/voice file (max 10 MB) "
+        "followed by a `.txt` script (up to 35,000 chars)."
     )
 
 
@@ -580,27 +581,33 @@ async def voice_or_audio_handler(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if message.voice is not None:
-        media = message.voice
-        file_name = "voice.ogg"
-        mime_type = media.mime_type or "audio/ogg"
-    elif message.audio is not None:
-        media = message.audio
-        file_name = media.file_name
-        mime_type = media.mime_type
-    else:
+        await _handle_audio_upload(update, chat.id, message.voice, "voice.ogg", message.voice.mime_type or "audio/ogg")
         return
-
-    await _handle_audio_upload(update, chat.id, media, file_name, mime_type)
+    if message.audio is not None:
+        await _handle_audio_upload(
+            update,
+            chat.id,
+            message.audio,
+            message.audio.file_name or "audio.mp3",
+            message.audio.mime_type,
+        )
 
 
 async def text_hint_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _is_authorized(update):
         return
-    if update.effective_message is not None:
-        await update.effective_message.reply_text(
-            "1. Send a `5–15s` reference voice/audio file to set your temporary default voice.\n"
-            "2. Send a `.txt` Hindi script (up to 35,000 chars).\n"
-            "Send /reset anytime to clear your default voice."
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+
+    session = user_sessions.get(chat.id)
+    if session and session.get("default_voice_set"):
+        await message.reply_text("Your default voice is active! Upload your `.txt` script (up to 35,000 chars).")
+    else:
+        await message.reply_text(
+            "Please upload a `5–60s` reference voice/audio file first to set your temporary default voice, "
+            "then upload your `.txt` script."
         )
 
 
@@ -609,98 +616,12 @@ class HealthHandler(tornado.web.RequestHandler):
         ptb_app: Application = self.settings["ptb_application"]
         self.set_header("Content-Type", "application/json")
         self.set_status(HTTPStatus.OK if ptb_app.running else HTTPStatus.SERVICE_UNAVAILABLE)
-        self.finish(json.dumps({"status": "ok" if ptb_app.running else "starting"}))
+        self.finish(json.dumps({"status": "ok" if ptb_app.running else "starting", "engine": "sarvam-ai"}))
 
     def head(self) -> None:
         ptb_app: Application = self.settings["ptb_application"]
         self.set_status(HTTPStatus.OK if ptb_app.running else HTTPStatus.SERVICE_UNAVAILABLE)
         self.finish()
-
-
-class JobCompleteHandler(tornado.web.RequestHandler):
-    """Auto-wipes /tmp/{chat_id}_default_ref* and session state after GPU worker finishes."""
-
-    async def post(self) -> None:
-        _, expected_key = _get_worker_config()
-        received_key = self.request.headers.get("X-API-Key", "").strip()
-        if not expected_key or not secrets.compare_digest(received_key, expected_key):
-            self.set_status(HTTPStatus.UNAUTHORIZED)
-            self.finish("Unauthorized")
-            return
-
-        try:
-            payload = json.loads(self.request.body.decode("utf-8"))
-            chat_id = int(payload["chat_id"])
-        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            self.set_status(HTTPStatus.BAD_REQUEST)
-            self.finish("Invalid payload; chat_id is required")
-            return
-
-        async with _get_chat_lock(chat_id):
-            _wipe_user_files_and_session(chat_id)
-
-        job_status = str(payload.get("status", "completed"))
-        error_text = str(payload.get("error") or "")
-
-        ptb_app: Application = self.settings["ptb_application"]
-        if job_status == "failed":
-            msg = (
-                f"Voice synthesis failed: {error_text[:250]}\n\n"
-                "Your temporary reference voice has been wiped from Render. "
-                "Send a new reference voice + `.txt` anytime."
-            )
-        else:
-            msg = (
-                "Your temporary reference voice has been wiped from Render and your session has been reset. "
-                "Send a new reference voice + `.txt` anytime!"
-            )
-
-        try:
-            await ptb_app.bot.send_message(chat_id=chat_id, text=msg)
-        except Exception as exc:
-            logger.warning("Failed to send /job-complete notice to chat_id=%s: %s", chat_id, exc)
-
-        self.set_header("Content-Type", "application/json")
-        self.set_status(HTTPStatus.OK)
-        self.finish('{"status": "wiped"}')
-
-
-class RegisterWorkerHandler(tornado.web.RequestHandler):
-    """Allows the Kaggle GPU worker to auto-register its latest Cloudflare Tunnel URL."""
-
-    def post(self) -> None:
-        global ACTIVE_WORKER_URL
-        _, expected_key = _get_worker_config()
-        received_key = self.request.headers.get("X-API-Key", "").strip()
-        if not expected_key or not secrets.compare_digest(received_key, expected_key):
-            self.set_status(HTTPStatus.UNAUTHORIZED)
-            self.finish("Unauthorized")
-            return
-
-        try:
-            payload = json.loads(self.request.body.decode("utf-8"))
-            worker_url = str(payload["worker_url"]).strip().rstrip("/")
-        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            self.set_status(HTTPStatus.BAD_REQUEST)
-            self.finish("Invalid payload; worker_url is required")
-            return
-
-        parsed = urlparse(worker_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            self.set_status(HTTPStatus.BAD_REQUEST)
-            self.finish("Invalid worker_url")
-            return
-
-        if ACTIVE_WORKER_URL != worker_url:
-            logger.info("Registered active GPU worker URL: %s", worker_url)
-        ACTIVE_WORKER_URL = worker_url
-
-        if PENDING_JOBS:
-            asyncio.create_task(_dispatch_pending_jobs())
-
-        self.set_header("Content-Type", "application/json")
-        self.set_status(HTTPStatus.OK)
-        self.finish(json.dumps({"status": "registered", "worker_url": ACTIVE_WORKER_URL, "pending_jobs": len(PENDING_JOBS)}))
 
 
 class TelegramWebhookHandler(tornado.web.RequestHandler):
@@ -746,9 +667,8 @@ async def main() -> None:
     if not bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required.")
 
-    worker_url, api_key = _get_worker_config()
-    if not worker_url or not api_key:
-        logger.warning("TTS_WORKER_URL or WORKER_API_KEY is not set; synthesis requests will fail until configured.")
+    if not os.getenv("SARVAM_API_KEY", "").strip():
+        logger.warning("SARVAM_API_KEY is not set; voice cloning requests will fail until configured.")
 
     raw_webhook_url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
     full_webhook_url, webhook_path = _resolve_webhook_url_and_path(raw_webhook_url)
@@ -776,8 +696,6 @@ async def main() -> None:
         [
             (r"/", HealthHandler),
             (r"/health", HealthHandler),
-            (r"/job-complete", JobCompleteHandler),
-            (r"/register-worker", RegisterWorkerHandler),
             (rf"{escaped_path}/?", TelegramWebhookHandler),
         ],
         ptb_application=ptb_app,
@@ -789,49 +707,41 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
-        except (NotImplementedError, RuntimeError):
+        except NotImplementedError:
             pass
 
     async with ptb_app:
         await ptb_app.start()
-
         http_server = tornado_app.listen(port, address="0.0.0.0")
-        logger.info("HTTP server listening on 0.0.0.0:%d (webhook path: %s, health: /health)", port, escaped_path)
+        logger.info("Sarvam AI Voice Cloning Bot listening on 0.0.0.0:%d (webhook: %s)", port, escaped_path)
 
         if full_webhook_url:
-            current_info = await ptb_app.bot.get_webhook_info()
-            if current_info.url != full_webhook_url or webhook_secret:
-                set_webhook_kwargs = {
-                    "url": full_webhook_url,
-                    "allowed_updates": Update.ALL_TYPES,
-                }
-                if webhook_secret:
-                    set_webhook_kwargs["secret_token"] = webhook_secret
-                await ptb_app.bot.set_webhook(**set_webhook_kwargs)
-                logger.info("Running in WEBHOOK mode at %s", full_webhook_url)
-            else:
-                logger.info("Running in WEBHOOK mode (already registered at %s)", full_webhook_url)
+            await ptb_app.bot.set_webhook(
+                url=full_webhook_url,
+                secret_token=webhook_secret or None,
+                drop_pending_updates=False,
+            )
+            logger.info("Telegram webhook registered: %s", full_webhook_url)
         else:
+            if ptb_app.updater is None:
+                raise RuntimeError("Updater is unavailable for local polling mode.")
             await ptb_app.bot.delete_webhook(drop_pending_updates=False)
-            await ptb_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
-            logger.info("WEBHOOK_URL not set; running in LOCAL POLLING mode (health server active on /health).")
+            await ptb_app.updater.start_polling(drop_pending_updates=False)
+            logger.info("WEBHOOK_URL not set; running in LOCAL POLLING mode.")
 
         try:
             await stop_event.wait()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
         finally:
-            logger.info("Shutting down bot server...")
             if ptb_app.updater and ptb_app.updater.running:
                 await ptb_app.updater.stop()
             http_server.stop()
-            if hasattr(http_server, "close_all_connections"):
-                await http_server.close_all_connections()
             await ptb_app.stop()
-            for chat_id in list(user_sessions.keys()):
-                _wipe_user_files_and_session(chat_id)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Bot stopped by user.")
+        pass
