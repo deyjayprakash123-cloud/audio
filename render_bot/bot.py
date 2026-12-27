@@ -5,6 +5,7 @@ import os
 import secrets
 import signal
 import tempfile
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Optional
@@ -82,8 +83,13 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # Ephemeral per-user session state: chat_id -> {"default_voice_set": bool, "ref_audio_path": str}
 user_sessions: dict[int, dict[str, Any]] = {}
+PENDING_JOBS: dict[int, dict[str, Any]] = {}
 CHAT_LOCKS: dict[int, asyncio.Lock] = {}
 PTB_APP_REF: Optional[Application] = None
+LAST_KAGGLE_WAKE_AT: float = 0.0
+KAGGLE_NOTEBOOK_RAW_URL = (
+    "https://raw.githubusercontent.com/deyjayprakash123-cloud/audio/main/gpu_worker/kaggle_t4_worker.ipynb"
+)
 
 
 def _get_chat_lock(chat_id: int) -> asyncio.Lock:
@@ -106,6 +112,7 @@ def _safe_unlink(path: Optional[str | Path]) -> None:
 def _wipe_user_files_and_session(chat_id: int) -> None:
     """Delete /tmp/{chat_id}_default_ref* and /tmp/{chat_id}_script.txt and clear session."""
     user_sessions.pop(chat_id, None)
+    PENDING_JOBS.pop(chat_id, None)
     for ref_file in TMP_DIR.glob(f"{chat_id}_default_ref*"):
         _safe_unlink(ref_file)
     _safe_unlink(TMP_DIR / f"{chat_id}_script.txt")
@@ -257,6 +264,171 @@ async def _handle_audio_upload(
     )
 
 
+def _has_kaggle_wake_config() -> bool:
+    return bool(
+        os.getenv("KAGGLE_USERNAME", "").strip()
+        and os.getenv("KAGGLE_KEY", "").strip()
+        and os.getenv("KAGGLE_KERNEL_SLUG", "").strip()
+    )
+
+
+async def _trigger_kaggle_wake() -> tuple[bool, str]:
+    """Push/run the private Kaggle notebook via Kaggle REST API when the worker is asleep."""
+    global LAST_KAGGLE_WAKE_AT
+    now = time.monotonic()
+    if now - LAST_KAGGLE_WAKE_AT < 90.0:
+        return True, "Kaggle wake already triggered recently."
+
+    k_user = os.getenv("KAGGLE_USERNAME", "").strip()
+    k_key = os.getenv("KAGGLE_KEY", "").strip()
+    k_slug = os.getenv("KAGGLE_KERNEL_SLUG", "").strip()
+    _, worker_api_key = _get_worker_config()
+    hf_token = os.getenv("HF_TOKEN", "").strip()
+    if not (k_user and k_key and k_slug):
+        return False, "Kaggle auto-wake env vars not configured."
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            nb_resp = await client.get(KAGGLE_NOTEBOOK_RAW_URL)
+            if nb_resp.status_code != HTTPStatus.OK:
+                return False, f"Failed to fetch notebook template (HTTP {nb_resp.status_code})."
+            nb_json = nb_resp.json()
+
+            # Inject runtime credentials into Cell 2 of the private kernel push payload
+            # so the committed run works even if Kaggle Secrets are not attached.
+            cells = nb_json.get("cells", [])
+            if len(cells) >= 3:
+                cells[2]["source"] = [
+                    "import os\n",
+                    f"os.environ['WORKER_API_KEY'] = {json.dumps(worker_api_key)}\n",
+                    f"os.environ['HF_TOKEN'] = {json.dumps(hf_token)}\n" if hf_token else "",
+                    "os.environ.setdefault('WHISPER_MODEL_SIZE', 'tiny')\n",
+                    "print('Configured:', bool(os.environ.get('WORKER_API_KEY')))\n",
+                ]
+
+            push_payload = {
+                "slug": k_slug,
+                "newTitle": k_slug.split("/")[-1],
+                "text": json.dumps(nb_json),
+                "language": "python",
+                "kernelType": "notebook",
+                "isPrivate": True,
+                "enableGpu": True,
+                "enableInternet": True,
+            }
+            push_resp = await client.post(
+                "https://www.kaggle.com/api/v1/kernels/push",
+                auth=(k_user, k_key),
+                json=push_payload,
+            )
+            if push_resp.status_code not in (HTTPStatus.OK, HTTPStatus.CREATED):
+                logger.error("Kaggle kernels/push failed (%s): %s", push_resp.status_code, push_resp.text[:300])
+                return False, f"Kaggle API returned HTTP {push_resp.status_code}."
+
+            LAST_KAGGLE_WAKE_AT = now
+            logger.info("Triggered Kaggle GPU wake for %s: %s", k_slug, push_resp.text[:200])
+            return True, "Triggered Kaggle wake."
+    except Exception as exc:
+        logger.exception("Failed to trigger Kaggle wake: %s", exc)
+        return False, str(exc)
+
+
+async def _post_job_to_worker(
+    worker_url: str,
+    api_key: str,
+    bot_token: str,
+    callback_url: str,
+    chat_id: int,
+    status_msg_id: int,
+    script_path: Path,
+    ref_audio_path: Path,
+) -> tuple[bool, bool, str]:
+    """Returns (ok, worker_unreachable, message)."""
+    try:
+        timeout = httpx.Timeout(JOB_SUBMIT_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            with open(script_path, "rb") as txt_fh, open(ref_audio_path, "rb") as ref_fh:
+                files = {
+                    "script_file": (script_path.name, txt_fh, "text/plain; charset=utf-8"),
+                    "ref_audio": (ref_audio_path.name, ref_fh, "application/octet-stream"),
+                }
+                data = {
+                    "chat_id": str(chat_id),
+                    "status_msg_id": str(status_msg_id),
+                    "bot_token": bot_token,
+                    "callback_url": callback_url,
+                }
+                resp = await client.post(
+                    f"{worker_url}/jobs",
+                    files=files,
+                    data=data,
+                    headers={"X-API-Key": api_key},
+                )
+
+        if resp.status_code in (HTTPStatus.OK, HTTPStatus.ACCEPTED):
+            payload = resp.json()
+            total_chunks = payload.get("total_chunks", "?")
+            return (
+                True,
+                False,
+                f"Queued on Kaggle T4 GPU ({total_chunks} chunks).\n"
+                "Progress will update every 10%, and your MP3 will arrive here directly!",
+            )
+
+        err_body = resp.text
+        logger.error("Worker /jobs returned HTTP %s: %s", resp.status_code, err_body[:400])
+        if resp.status_code in (
+            HTTPStatus.NOT_FOUND,
+            HTTPStatus.BAD_GATEWAY,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            HTTPStatus.GATEWAY_TIMEOUT,
+            530,
+        ):
+            return False, True, "Kaggle T4 GPU worker is offline."
+        return False, False, f"Worker rejected job (HTTP {resp.status_code}): {err_body[:250]}"
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return False, True, "Could not reach the Kaggle T4 GPU worker."
+    except httpx.HTTPError as exc:
+        logger.exception("HTTP error submitting job: %s", exc)
+        return False, True, "Network error while contacting the GPU worker."
+
+
+async def _dispatch_pending_jobs() -> None:
+    """Called when Kaggle registers via /register-worker to flush any queued Telegram jobs."""
+    worker_url, api_key = _get_worker_config()
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    callback_url = _get_callback_url()
+    if not worker_url or not api_key or not bot_token or PTB_APP_REF is None:
+        return
+
+    for chat_id in list(PENDING_JOBS.keys()):
+        job_info = PENDING_JOBS.pop(chat_id, None)
+        if not job_info:
+            continue
+        script_path = Path(job_info["script_path"])
+        ref_audio_path = Path(job_info["ref_audio_path"])
+        status_msg_id = int(job_info["status_msg_id"])
+        if not script_path.exists() or not ref_audio_path.exists():
+            continue
+
+        try:
+            ok, _unreachable, msg = await _post_job_to_worker(
+                worker_url,
+                api_key,
+                bot_token,
+                callback_url,
+                chat_id,
+                status_msg_id,
+                script_path,
+                ref_audio_path,
+            )
+            await PTB_APP_REF.bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=msg)
+        except Exception as exc:
+            logger.warning("Failed dispatching queued job for chat_id=%s: %s", chat_id, exc)
+        finally:
+            _safe_unlink(script_path)
+
+
 async def _handle_txt_upload(update: Update, chat_id: int, doc) -> None:
     message = update.effective_message
     if message is None:
@@ -313,64 +485,60 @@ async def _handle_txt_upload(update: Update, chat_id: int, doc) -> None:
 
     worker_url, api_key = _get_worker_config()
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if not worker_url or not api_key or not bot_token:
+    if not api_key or not bot_token:
         _safe_unlink(script_path)
-        await message.reply_text("Bot configuration error: TTS_WORKER_URL or WORKER_API_KEY is not set.")
+        await message.reply_text("Bot configuration error: WORKER_API_KEY or TELEGRAM_BOT_TOKEN is not set.")
         return
 
     status_msg = await message.reply_text("Submitting job to Kaggle T4 GPU worker...")
     callback_url = _get_callback_url()
 
-    try:
-        timeout = httpx.Timeout(JOB_SUBMIT_TIMEOUT_SECONDS)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            with open(script_path, "rb") as txt_fh, open(ref_audio_path, "rb") as ref_fh:
-                files = {
-                    "script_file": (script_path.name, txt_fh, "text/plain; charset=utf-8"),
-                    "ref_audio": (Path(ref_audio_path).name, ref_fh, "application/octet-stream"),
-                }
-                data = {
-                    "chat_id": str(chat_id),
-                    "status_msg_id": str(status_msg.message_id),
-                    "bot_token": bot_token,
-                    "callback_url": callback_url,
-                }
-                resp = await client.post(
-                    f"{worker_url}/jobs",
-                    files=files,
-                    data=data,
-                    headers={"X-API-Key": api_key},
-                )
-
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED):
-            err_body = resp.text
-            logger.error("Worker /jobs returned HTTP %s: %s", resp.status_code, err_body[:400])
-            if resp.status_code in (HTTPStatus.BAD_GATEWAY, HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT, 530):
-                await status_msg.edit_text(
-                    "Kaggle T4 GPU worker is offline or unreachable right now. "
-                    "Your default voice is still saved—start the Kaggle worker + tunnel and re-upload your `.txt`."
-                )
-            else:
-                await status_msg.edit_text(f"Worker rejected job (HTTP {resp.status_code}): {err_body[:250]}")
-            return
-
-        payload = resp.json()
-        total_chunks = payload.get("total_chunks", "?")
-        await status_msg.edit_text(
-            f"Queued on Kaggle T4 GPU ({total_chunks} chunks).\n"
-            "Progress will update every 10%, and your MP3 will arrive here directly!"
+    ok = False
+    unreachable = not bool(worker_url)
+    msg = ""
+    if worker_url:
+        ok, unreachable, msg = await _post_job_to_worker(
+            worker_url,
+            api_key,
+            bot_token,
+            callback_url,
+            chat_id,
+            status_msg.message_id,
+            script_path,
+            Path(ref_audio_path),
         )
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        await status_msg.edit_text(
-            "Could not reach the Kaggle T4 GPU worker. Make sure the Kaggle notebook + Cloudflare Tunnel are running, "
-            "then re-upload your `.txt`."
-        )
-    except httpx.HTTPError as exc:
-        logger.exception("HTTP error submitting job: %s", exc)
-        await status_msg.edit_text("Network error while contacting the GPU worker. Please try again.")
-    finally:
-        # Script file is already sent to worker; keep default_ref until /job-complete wipes it.
+
+    if ok:
         _safe_unlink(script_path)
+        await status_msg.edit_text(msg)
+        return
+
+    if unreachable and _has_kaggle_wake_config():
+        PENDING_JOBS[chat_id] = {
+            "script_path": str(script_path),
+            "ref_audio_path": str(ref_audio_path),
+            "status_msg_id": status_msg.message_id,
+        }
+        woke, wake_detail = await _trigger_kaggle_wake()
+        if woke:
+            await status_msg.edit_text(
+                "Kaggle T4 GPU is waking up (~2–3 min)...\n"
+                "Your job is queued and will start automatically as soon as the GPU is ready!"
+            )
+            return
+        PENDING_JOBS.pop(chat_id, None)
+        _safe_unlink(script_path)
+        await status_msg.edit_text(f"Failed to wake Kaggle GPU: {wake_detail}")
+        return
+
+    _safe_unlink(script_path)
+    if unreachable:
+        await status_msg.edit_text(
+            "Kaggle T4 GPU worker is offline right now. "
+            "Your default voice is still saved—start the Kaggle worker and re-upload your `.txt`."
+        )
+    else:
+        await status_msg.edit_text(msg)
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -527,9 +695,12 @@ class RegisterWorkerHandler(tornado.web.RequestHandler):
             logger.info("Registered active GPU worker URL: %s", worker_url)
         ACTIVE_WORKER_URL = worker_url
 
+        if PENDING_JOBS:
+            asyncio.create_task(_dispatch_pending_jobs())
+
         self.set_header("Content-Type", "application/json")
         self.set_status(HTTPStatus.OK)
-        self.finish(json.dumps({"status": "registered", "worker_url": ACTIVE_WORKER_URL}))
+        self.finish(json.dumps({"status": "registered", "worker_url": ACTIVE_WORKER_URL, "pending_jobs": len(PENDING_JOBS)}))
 
 
 class TelegramWebhookHandler(tornado.web.RequestHandler):

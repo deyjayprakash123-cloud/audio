@@ -14,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
@@ -75,6 +76,7 @@ class WorkerState:
     whisper_model_size: str = "tiny"
     inference_lock: asyncio.Lock = asyncio.Lock()
     active_jobs: int = 0
+    last_activity: float = 0.0
 
 
 state = WorkerState()
@@ -521,11 +523,13 @@ def _process_ephemeral_job_sync(job: EphemeralJob) -> None:
 
 async def _run_job(job: EphemeralJob) -> None:
     state.active_jobs += 1
+    state.last_activity = time.time()
     try:
         async with state.inference_lock:
             await asyncio.to_thread(_process_ephemeral_job_sync, job)
     finally:
         state.active_jobs = max(0, state.active_jobs - 1)
+        state.last_activity = time.time()
 
 
 def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
@@ -584,6 +588,7 @@ async def lifespan(_app: FastAPI):
     state.whisper_model_size = os.getenv("WHISPER_MODEL_SIZE", "tiny").strip() or "tiny"
     whisper_device = os.getenv("WHISPER_DEVICE", "cpu").strip() or "cpu"
     state.whisper_model = WhisperModel(state.whisper_model_size, device=whisper_device, compute_type="int8")
+    state.last_activity = time.time()
     logger.info("Kaggle T4 GPU worker ready (%dx %s).", len(state.models), state.device)
     try:
         yield
@@ -600,6 +605,7 @@ app = FastAPI(title="IndicF5 Ephemeral Kaggle T4 GPU Worker", lifespan=lifespan)
 
 @app.get("/health")
 async def health_check() -> dict[str, Any]:
+    idle_seconds = round(max(0.0, time.time() - state.last_activity), 1) if state.last_activity else 0.0
     return {
         "status": "ok",
         "device": state.device,
@@ -607,6 +613,7 @@ async def health_check() -> dict[str, Any]:
         "whisper_model": state.whisper_model_size,
         "models_loaded": state.indicf5_model is not None and state.whisper_model is not None,
         "active_jobs": state.active_jobs,
+        "idle_seconds": idle_seconds,
     }
 
 
