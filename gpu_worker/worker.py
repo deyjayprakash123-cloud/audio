@@ -41,8 +41,8 @@ SAMPLE_RATE = 24000
 MAX_CHUNK_CHARS = int(os.getenv("MAX_CHUNK_CHARS", "230"))
 SENTENCE_PAUSE_SAMPLES = int(0.18 * SAMPLE_RATE)  # 4320 samples (0.18s)
 PARAGRAPH_PAUSE_SAMPLES = int(0.45 * SAMPLE_RATE)  # 10800 samples (0.45s)
-MAX_REF_AUDIO_SECONDS = float(os.getenv("MAX_REF_AUDIO_SECONDS", "7.0"))
-INDICF5_NFE_STEPS = int(os.getenv("INDICF5_NFE_STEPS", "12"))
+MAX_REF_AUDIO_SECONDS = float(os.getenv("MAX_REF_AUDIO_SECONDS", "10.0"))
+INDICF5_NFE_STEPS = int(os.getenv("INDICF5_NFE_STEPS", "24"))
 MAX_TXT_CHARS = 35_000
 MAX_TXT_BYTES = 250 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
@@ -212,10 +212,10 @@ def _transcribe_reference(whisper_model: WhisperModel, ref_wav_path: Path) -> st
     finally:
         ref_16k_path.unlink(missing_ok=True)
 
-    segments, _ = whisper_model.transcribe(audio_16k, language="hi", beam_size=5)
+    segments, _ = whisper_model.transcribe(audio_16k, language="hi", beam_size=5, vad_filter=True)
     transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
     if not transcript:
-        segments, _ = whisper_model.transcribe(audio_16k, beam_size=5)
+        segments, _ = whisper_model.transcribe(audio_16k, beam_size=5, vad_filter=True)
         transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
     return transcript
 
@@ -585,7 +585,7 @@ async def lifespan(_app: FastAPI):
             logger.warning("Could not load 2nd GPU worker on cuda:1 (using 1 GPU): %s", exc)
             torch.cuda.set_device(0)
 
-    state.whisper_model_size = os.getenv("WHISPER_MODEL_SIZE", "tiny").strip() or "tiny"
+    state.whisper_model_size = os.getenv("WHISPER_MODEL_SIZE", "base").strip() or "base"
     whisper_device = os.getenv("WHISPER_DEVICE", "cpu").strip() or "cpu"
     state.whisper_model = WhisperModel(state.whisper_model_size, device=whisper_device, compute_type="int8")
     state.last_activity = time.time()
