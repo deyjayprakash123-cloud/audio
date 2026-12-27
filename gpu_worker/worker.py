@@ -5,6 +5,9 @@ import os
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# Kaggle's Jupyter kernel exports MPLBACKEND=module://matplotlib_inline.backend_inline,
+# which crashes matplotlib inside an isolated venv that runs headless FastAPI.
+os.environ["MPLBACKEND"] = "Agg"
 
 import re
 import secrets
