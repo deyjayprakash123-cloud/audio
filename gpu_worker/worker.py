@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,11 +37,11 @@ logger = logging.getLogger("gpu_worker")
 
 INDICF5_REPO_ID = "ai4bharat/IndicF5"
 SAMPLE_RATE = 24000
-MAX_CHUNK_CHARS = 175
+MAX_CHUNK_CHARS = int(os.getenv("MAX_CHUNK_CHARS", "230"))
 SENTENCE_PAUSE_SAMPLES = int(0.18 * SAMPLE_RATE)  # 4320 samples (0.18s)
 PARAGRAPH_PAUSE_SAMPLES = int(0.45 * SAMPLE_RATE)  # 10800 samples (0.45s)
-MAX_REF_AUDIO_SECONDS = float(os.getenv("MAX_REF_AUDIO_SECONDS", "12.0"))
-INDICF5_NFE_STEPS = int(os.getenv("INDICF5_NFE_STEPS", "16"))
+MAX_REF_AUDIO_SECONDS = float(os.getenv("MAX_REF_AUDIO_SECONDS", "7.0"))
+INDICF5_NFE_STEPS = int(os.getenv("INDICF5_NFE_STEPS", "12"))
 MAX_TXT_CHARS = 35_000
 MAX_TXT_BYTES = 250 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
@@ -68,6 +69,7 @@ class EphemeralJob:
 
 class WorkerState:
     indicf5_model: Any = None
+    models: list[tuple[Any, str]] = []
     whisper_model: Optional[WhisperModel] = None
     device: str = "cpu"
     whisper_model_size: str = "tiny"
@@ -290,6 +292,8 @@ def _encode_pcm_to_mp3_parts(pcm_files: list[Path], work_dir: Path) -> list[Path
             "1",
             "-i",
             str(combined_pcm),
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
             "-ac",
             "1",
             "-codec:a",
@@ -384,73 +388,102 @@ def _process_ephemeral_job_sync(job: EphemeralJob) -> None:
 
         last_reported_decile = 0
         total_samples = 0
+        active_models = state.models or [(state.indicf5_model, state.device)]
 
-        with torch.inference_mode():
+        def _synth_one(worker_slot: int, text_piece: str) -> np.ndarray:
+            model_obj, dev_str = active_models[worker_slot]
+            if dev_str.startswith("cuda:") and torch.cuda.is_available():
+                torch.cuda.set_device(int(dev_str.split(":")[1]))
+            with torch.inference_mode():
+                if use_fast_f5 and f5_infer_process is not None and hasattr(model_obj, "ema_model"):
+                    speed = getattr(getattr(model_obj, "config", None), "speed", 1.0)
+                    raw_audio, _, _ = f5_infer_process(
+                        prep_ref_audio,
+                        prep_ref_text,
+                        text_piece,
+                        model_obj.ema_model,
+                        model_obj.vocoder,
+                        mel_spec_type="vocos",
+                        nfe_step=INDICF5_NFE_STEPS,
+                        speed=speed,
+                        device=model_obj.device,
+                    )
+                    norm = _normalize_audio(raw_audio)
+                    if norm.size > 0:
+                        return norm
+                    logger.warning("Fast F5 returned silent audio on GPU %s; falling back to model().", dev_str)
+                raw_audio = model_obj(
+                    text_piece,
+                    ref_audio_path=str(ref_24k_path),
+                    ref_text=ref_text,
+                )
+                return _normalize_audio(raw_audio)
+
+        def _write_chunk_pcm(idx: int, spec: ChunkSpec, norm: np.ndarray) -> None:
+            nonlocal total_samples
+            if norm.size > 0:
+                pcm_path = pcm_dir / f"{idx:05d}.pcm"
+                pcm_path.write_bytes((norm * 32767.0).astype("<i2").tobytes())
+                pcm_files.append(pcm_path)
+                total_samples += norm.size
+
+                if spec.pause_after_samples > 0:
+                    pause_path = pcm_dir / f"{idx:05d}_p.pcm"
+                    pause_path.write_bytes(np.zeros(spec.pause_after_samples, dtype="<i2").tobytes())
+                    pcm_files.append(pause_path)
+                    total_samples += spec.pause_after_samples
+
+        def _maybe_report_progress(done_count: int) -> None:
+            nonlocal last_reported_decile
+            pct = int((done_count / total) * 100)
+            decile = pct // 10
+            if decile > last_reported_decile and done_count < total:
+                last_reported_decile = decile
+                _telegram_edit_message(
+                    job.bot_token,
+                    job.chat_id,
+                    job.status_msg_id,
+                    f"Generating cloned Hindi MP3 on T4 GPU ({len(active_models)}x)...\n"
+                    f"Progress: {done_count}/{total} chunks ({pct}%)",
+                )
+
+        if len(active_models) >= 2:
+            # Dual-GPU parallel synthesis across cuda:0 and cuda:1
+            results: dict[int, np.ndarray] = {}
+            next_to_flush = 1
+            completed = 0
+            with ThreadPoolExecutor(max_workers=len(active_models)) as pool:
+                future_to_idx = {
+                    pool.submit(_synth_one, (idx - 1) % len(active_models), spec.text): idx
+                    for idx, spec in enumerate(chunks, start=1)
+                }
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    try:
+                        results[idx] = fut.result()
+                    except Exception as chunk_exc:
+                        logger.warning("Skipping chunk %d/%d: %s", idx, total, chunk_exc)
+                        results[idx] = np.array([], dtype=np.float32)
+                    completed += 1
+                    while next_to_flush in results:
+                        _write_chunk_pcm(next_to_flush, chunks[next_to_flush - 1], results.pop(next_to_flush))
+                        next_to_flush += 1
+                    if completed % 10 == 0 and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    _maybe_report_progress(completed)
+        else:
             for idx, spec in enumerate(chunks, start=1):
                 try:
-                    raw_audio = None
-                    if use_fast_f5 and f5_infer_process is not None:
-                        speed = getattr(getattr(state.indicf5_model, "config", None), "speed", 1.0)
-                        # Run in float32 (no float16 autocast): vocos iSTFT overflows to NaN in fp16.
-                        raw_audio, _, _ = f5_infer_process(
-                            prep_ref_audio,
-                            prep_ref_text,
-                            spec.text,
-                            state.indicf5_model.ema_model,
-                            state.indicf5_model.vocoder,
-                            mel_spec_type="vocos",
-                            nfe_step=INDICF5_NFE_STEPS,
-                            speed=speed,
-                            device=state.indicf5_model.device,
-                        )
-                        norm = _normalize_audio(raw_audio)
-                        if norm.size == 0:
-                            logger.warning("Fast F5 returned silent audio on chunk %d/%d; falling back to model().", idx, total)
-                            raw_audio = state.indicf5_model(
-                                spec.text,
-                                ref_audio_path=str(ref_24k_path),
-                                ref_text=ref_text,
-                            )
-                            norm = _normalize_audio(raw_audio)
-                    else:
-                        raw_audio = state.indicf5_model(
-                            spec.text,
-                            ref_audio_path=str(ref_24k_path),
-                            ref_text=ref_text,
-                        )
-                        norm = _normalize_audio(raw_audio)
+                    norm = _synth_one(0, spec.text)
                 except Exception as chunk_exc:
                     logger.warning("Skipping chunk %d/%d: %s", idx, total, chunk_exc)
                     norm = np.array([], dtype=np.float32)
-
-                if norm.size > 0:
-                    pcm_path = pcm_dir / f"{idx:05d}.pcm"
-                    pcm_bytes = (norm * 32767.0).astype("<i2").tobytes()
-                    pcm_path.write_bytes(pcm_bytes)
-                    pcm_files.append(pcm_path)
-                    total_samples += norm.size
-
-                    if spec.pause_after_samples > 0:
-                        pause_path = pcm_dir / f"{idx:05d}_p.pcm"
-                        pause_path.write_bytes(np.zeros(spec.pause_after_samples, dtype="<i2").tobytes())
-                        pcm_files.append(pause_path)
-                        total_samples += spec.pause_after_samples
-
+                _write_chunk_pcm(idx, spec, norm)
                 if idx % 10 == 0 and torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 if idx % 25 == 0:
                     gc.collect()
-
-                pct = int((idx / total) * 100)
-                decile = pct // 10
-                if decile > last_reported_decile and idx < total:
-                    last_reported_decile = decile
-                    _telegram_edit_message(
-                        job.bot_token,
-                        job.chat_id,
-                        job.status_msg_id,
-                        f"Generating cloned Hindi MP3 on T4 GPU...\nProgress: {idx}/{total} chunks ({pct}%)",
-                    )
+                _maybe_report_progress(idx)
 
         if not pcm_files:
             raise RuntimeError("IndicF5 produced empty audio.")
@@ -511,33 +544,52 @@ def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    state.device = "cuda" if torch.cuda.is_available() else "cpu"
-    logger.info("Loading %s on %s...", INDICF5_REPO_ID, state.device)
+    state.device = "cuda:0" if torch.cuda.is_available() else "cpu"
     hf_token = (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
-    model = AutoModel.from_pretrained(
-        INDICF5_REPO_ID,
-        trust_remote_code=True,
-        token=hf_token,
-        low_cpu_mem_usage=False,
-    )
-    if os.name == "nt":
-        for attr in ("vocoder", "ema_model"):
-            sub = getattr(model, attr, None)
-            if sub is not None and hasattr(sub, "_orig_mod"):
-                setattr(model, attr, sub._orig_mod)
-    model = model.to(state.device)
-    if hasattr(model, "eval"):
-        model.eval()
-    state.indicf5_model = model
+
+    def _load_indicf5_on(dev_str: str) -> Any:
+        if dev_str.startswith("cuda:") and torch.cuda.is_available():
+            torch.cuda.set_device(int(dev_str.split(":")[1]))
+        m = AutoModel.from_pretrained(
+            INDICF5_REPO_ID,
+            trust_remote_code=True,
+            token=hf_token,
+            low_cpu_mem_usage=False,
+        )
+        if os.name == "nt":
+            for attr in ("vocoder", "ema_model"):
+                sub = getattr(m, attr, None)
+                if sub is not None and hasattr(sub, "_orig_mod"):
+                    setattr(m, attr, sub._orig_mod)
+        m = m.to(dev_str)
+        if hasattr(m, "eval"):
+            m.eval()
+        return m
+
+    logger.info("Loading %s on %s...", INDICF5_REPO_ID, state.device)
+    model_0 = _load_indicf5_on(state.device)
+    state.indicf5_model = model_0
+    state.models = [(model_0, state.device)]
+
+    if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        try:
+            logger.info("Detected 2nd GPU — loading parallel %s worker on cuda:1...", INDICF5_REPO_ID)
+            model_1 = _load_indicf5_on("cuda:1")
+            state.models.append((model_1, "cuda:1"))
+            torch.cuda.set_device(0)
+        except Exception as exc:
+            logger.warning("Could not load 2nd GPU worker on cuda:1 (using 1 GPU): %s", exc)
+            torch.cuda.set_device(0)
 
     state.whisper_model_size = os.getenv("WHISPER_MODEL_SIZE", "tiny").strip() or "tiny"
     whisper_device = os.getenv("WHISPER_DEVICE", "cpu").strip() or "cpu"
     state.whisper_model = WhisperModel(state.whisper_model_size, device=whisper_device, compute_type="int8")
-    logger.info("Kaggle T4 GPU worker ready.")
+    logger.info("Kaggle T4 GPU worker ready (%dx %s).", len(state.models), state.device)
     try:
         yield
     finally:
         state.indicf5_model = None
+        state.models = []
         state.whisper_model = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -551,6 +603,7 @@ async def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
         "device": state.device,
+        "gpu_count": len(state.models),
         "whisper_model": state.whisper_model_size,
         "models_loaded": state.indicf5_model is not None and state.whisper_model is not None,
         "active_jobs": state.active_jobs,
