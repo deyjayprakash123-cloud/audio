@@ -1,0 +1,17 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary audio / output artifacts
+*.wav
+*.mp3
+*.ogg
+tmp/
