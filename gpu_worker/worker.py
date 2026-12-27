@@ -108,9 +108,136 @@ def _split_long_segment(segment: str, max_chars: int = MAX_CHUNK_CHARS) -> list[
     return chunks
 
 
+_HINDI_0_99 = [
+    "शून्य", "एक", "दो", "तीन", "चार", "पांच", "छह", "सात", "आठ", "नौ",
+    "दस", "ग्यारह", "बारह", "तेरह", "चौदह", "पंद्रह", "सोलह", "सत्रह", "अठारह", "उन्नीस",
+    "बीस", "इक्कीस", "बाईस", "तेईस", "चौबीस", "पच्चीस", "छब्बीस", "सत्ताईस", "अट्ठाईस", "उनतीस",
+    "तीस", "इकतीस", "बत्तीस", "तैंतीस", "चौंतीस", "पैंतीस", "छत्तीस", "सैंतीस", "अड़तीस", "उनतालीस",
+    "चालीस", "इकतालीस", "बयालीस", "तैंतालीस", "चवालीस", "पैंतालीस", "छियालीस", "सैंतालीस", "अड़तालीस", "उनचास",
+    "पचास", "इक्यावन", "बावन", "तिरपन", "चौवन", "पचपन", "छप्पन", "सत्तावन", "अट्ठावन", "उनसठ",
+    "साठ", "इकसठ", "बासठ", "तिरसठ", "चौंसठ", "पैंसठ", "छियासठ", "सड़सठ", "अड़सठ", "उनहत्तर",
+    "सत्तर", "इकहत्तर", "बहत्तर", "तिहत्तर", "चौहत्तर", "पचहत्तर", "छिहत्तर", "सतहत्तर", "अठहत्तर", "उनासी",
+    "अस्सी", "इक्यासी", "बयासी", "तिरासी", "चौरासी", "पचासी", "छियासी", "सत्तासी", "अट्ठासी", "नवासी",
+    "नब्बे", "इक्यानवे", "बानवे", "तिरानवे", "चौरानवे", "पचानवे", "छियानवे", "सत्तानवे", "अट्ठानवे", "निन्यानवे",
+]
+
+_COMMON_ENGLISH_TO_HINDI = {
+    "ai": "एआई", "app": "ऐप", "audio": "ऑडियो", "bot": "बॉट", "chapter": "चैप्टर",
+    "cpu": "सीपीयू", "ep": "एपिसोड", "episode": "एपिसोड", "fm": "एफएम", "gpu": "जीपीयू",
+    "hello": "हेलो", "hi": "हाय", "hindi": "हिंदी", "mp3": "एमपीथ्री", "no": "नो",
+    "ok": "ओके", "okay": "ओके", "part": "पार्ट", "please": "प्लीज़", "pocket": "पॉकेट",
+    "sir": "सर", "story": "स्टोरी", "super": "सुपर", "thanks": "थैंक्स", "thank": "थैंक",
+    "video": "वीडियो", "voice": "वॉइस", "yes": "येस", "yoddha": "योद्धा", "you": "यू",
+    "youtube": "यूट्यूब",
+}
+
+_HINGLISH_CONSONANTS = [
+    ("ksh", "क्ष"), ("gya", "ज्ञ"), ("sh", "श"), ("chh", "छ"), ("ch", "च"),
+    ("kh", "ख"), ("gh", "घ"), ("jh", "झ"), ("th", "थ"), ("dh", "ध"),
+    ("ph", "फ"), ("bh", "भ"), ("ng", "ंग"), ("tr", "त्र"),
+    ("k", "क"), ("q", "क"), ("g", "ग"), ("j", "ज"), ("z", "ज़"),
+    ("t", "त"), ("d", "द"), ("n", "न"), ("p", "प"), ("f", "फ़"),
+    ("b", "ब"), ("m", "म"), ("y", "य"), ("r", "र"), ("l", "ल"),
+    ("v", "व"), ("w", "व"), ("s", "स"), ("h", "ह"), ("c", "क"), ("x", "क्स"),
+]
+
+_HINGLISH_VOWELS = [
+    ("aa", ("आ", "ा")), ("ee", ("ई", "ी")), ("ii", ("ई", "ी")),
+    ("oo", ("ऊ", "ू")), ("uu", ("ऊ", "ू")), ("ai", ("ऐ", "ै")),
+    ("au", ("औ", "ौ")), ("ou", ("औ", "ौ")), ("ei", ("ए", "े")),
+    ("a", ("अ", "ा")), ("i", ("इ", "ि")), ("u", ("उ", "ु")),
+    ("e", ("ए", "े")), ("o", ("ओ", "ो")),
+]
+
+
+def _int_to_hindi_words(n: int) -> str:
+    if n < 0:
+        return f"माइनस {_int_to_hindi_words(-n)}"
+    if n < 100:
+        return _HINDI_0_99[n]
+    if n < 1000:
+        h, rem = divmod(n, 100)
+        return f"{_HINDI_0_99[h]} सौ" + (f" {_int_to_hindi_words(rem)}" if rem else "")
+    if n < 100_000:
+        th, rem = divmod(n, 1000)
+        return f"{_int_to_hindi_words(th)} हज़ार" + (f" {_int_to_hindi_words(rem)}" if rem else "")
+    if n < 10_000_000:
+        lk, rem = divmod(n, 100_000)
+        return f"{_int_to_hindi_words(lk)} लाख" + (f" {_int_to_hindi_words(rem)}" if rem else "")
+    cr, rem = divmod(n, 10_000_000)
+    return f"{_int_to_hindi_words(cr)} करोड़" + (f" {_int_to_hindi_words(rem)}" if rem else "")
+
+
+def _latin_word_to_devanagari(word: str) -> str:
+    lower = word.lower()
+    if lower in _COMMON_ENGLISH_TO_HINDI:
+        return _COMMON_ENGLISH_TO_HINDI[lower]
+
+    out: list[str] = []
+    i = 0
+    prev_was_cons = False
+    n = len(lower)
+    while i < n:
+        matched_v = False
+        for v_lat, (v_ind, v_matra) in _HINGLISH_VOWELS:
+            if lower.startswith(v_lat, i):
+                if prev_was_cons:
+                    if v_lat != "a" or i + 1 < n:
+                        out.append(v_matra if v_lat != "a" else "")
+                else:
+                    out.append(v_ind)
+                prev_was_cons = False
+                i += len(v_lat)
+                matched_v = True
+                break
+        if matched_v:
+            continue
+
+        matched_c = False
+        for c_lat, c_dev in _HINGLISH_CONSONANTS:
+            if lower.startswith(c_lat, i):
+                if prev_was_cons and i + len(c_lat) < n:
+                    out.append("्")
+                out.append(c_dev)
+                prev_was_cons = True
+                i += len(c_lat)
+                matched_c = True
+                break
+        if matched_c:
+            continue
+
+        i += 1
+        prev_was_cons = False
+    return "".join(out) or word
+
+
+def normalize_hinglish_and_numbers(text: str) -> str:
+    """Convert English numbers (355-356) and Hinglish/English words into Devanagari for IndicF5."""
+    # Number ranges like 355–356 or 355-356 -> तीन सौ पचपन से तीन सौ छप्पन
+    text = re.sub(
+        r"\b(\d{1,9})\s*[–—-]\s*(\d{1,9})\b",
+        lambda m: f"{_int_to_hindi_words(int(m.group(1)))} से {_int_to_hindi_words(int(m.group(2)))}",
+        text,
+    )
+    # Decimals like 2.5 -> दो दशमलव पांच
+    text = re.sub(
+        r"\b(\d{1,9})\.(\d+)\b",
+        lambda m: f"{_int_to_hindi_words(int(m.group(1)))} दशमलव "
+        + " ".join(_HINDI_0_99[int(d)] for d in m.group(2)),
+        text,
+    )
+    # Standalone integers
+    text = re.sub(r"\b\d{1,9}\b", lambda m: _int_to_hindi_words(int(m.group(0))), text)
+    # Clean separators that confuse TTS
+    text = text.replace("/", " ").replace("–", ", ").replace("—", ", ")
+    # Hinglish / English words -> Devanagari
+    text = re.sub(r"[A-Za-z]+", lambda m: _latin_word_to_devanagari(m.group(0)), text)
+    return text
+
+
 def split_hindi_chunks_with_pauses(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[ChunkSpec]:
-    """Split on ।, ., ?, !, and double newlines into <=175-char chunks with sentence/paragraph pauses."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    """Split on ।, ., ?, !, and double newlines into <=max_chars chunks with sentence/paragraph pauses."""
+    normalized = normalize_hinglish_and_numbers(text.replace("\r\n", "\n").replace("\r", "\n").strip())
     if not normalized:
         return []
 
