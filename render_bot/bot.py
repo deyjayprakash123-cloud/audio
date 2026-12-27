@@ -151,8 +151,11 @@ async def _is_authorized(update: Update) -> bool:
     return False
 
 
+ACTIVE_WORKER_URL: str = ""
+
+
 def _get_worker_config() -> tuple[str, str]:
-    worker_url = os.getenv("TTS_WORKER_URL", "").strip().rstrip("/")
+    worker_url = (ACTIVE_WORKER_URL or os.getenv("TTS_WORKER_URL", "")).strip().rstrip("/")
     api_key = os.getenv("WORKER_API_KEY", "").strip()
     return worker_url, api_key
 
@@ -494,6 +497,41 @@ class JobCompleteHandler(tornado.web.RequestHandler):
         self.finish('{"status": "wiped"}')
 
 
+class RegisterWorkerHandler(tornado.web.RequestHandler):
+    """Allows the Kaggle GPU worker to auto-register its latest Cloudflare Tunnel URL."""
+
+    def post(self) -> None:
+        global ACTIVE_WORKER_URL
+        _, expected_key = _get_worker_config()
+        received_key = self.request.headers.get("X-API-Key", "").strip()
+        if not expected_key or not secrets.compare_digest(received_key, expected_key):
+            self.set_status(HTTPStatus.UNAUTHORIZED)
+            self.finish("Unauthorized")
+            return
+
+        try:
+            payload = json.loads(self.request.body.decode("utf-8"))
+            worker_url = str(payload["worker_url"]).strip().rstrip("/")
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            self.set_status(HTTPStatus.BAD_REQUEST)
+            self.finish("Invalid payload; worker_url is required")
+            return
+
+        parsed = urlparse(worker_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            self.set_status(HTTPStatus.BAD_REQUEST)
+            self.finish("Invalid worker_url")
+            return
+
+        if ACTIVE_WORKER_URL != worker_url:
+            logger.info("Registered active GPU worker URL: %s", worker_url)
+        ACTIVE_WORKER_URL = worker_url
+
+        self.set_header("Content-Type", "application/json")
+        self.set_status(HTTPStatus.OK)
+        self.finish(json.dumps({"status": "registered", "worker_url": ACTIVE_WORKER_URL}))
+
+
 class TelegramWebhookHandler(tornado.web.RequestHandler):
     async def post(self) -> None:
         expected_secret: str = self.settings.get("webhook_secret", "")
@@ -568,6 +606,7 @@ async def main() -> None:
             (r"/", HealthHandler),
             (r"/health", HealthHandler),
             (r"/job-complete", JobCompleteHandler),
+            (r"/register-worker", RegisterWorkerHandler),
             (rf"{escaped_path}/?", TelegramWebhookHandler),
         ],
         ptb_application=ptb_app,

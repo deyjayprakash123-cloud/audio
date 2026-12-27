@@ -179,7 +179,12 @@ def _normalize_audio(audio: Any) -> np.ndarray:
     arr = np.squeeze(arr)
     if arr.ndim > 1:
         arr = arr.mean(axis=-1)
-    peak = float(np.max(np.abs(arr)))
+    if not np.isfinite(arr).all():
+        logger.warning("Non-finite samples (NaN/Inf) detected in synthesized audio; sanitizing.")
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+    if peak < 1e-4:
+        return np.array([], dtype=np.float32)
     if peak > 1.0:
         arr = arr / peak
     return np.clip(arr, -1.0, 1.0).astype(np.float32)
@@ -383,40 +388,37 @@ def _process_ephemeral_job_sync(job: EphemeralJob) -> None:
         with torch.inference_mode():
             for idx, spec in enumerate(chunks, start=1):
                 try:
+                    raw_audio = None
                     if use_fast_f5 and f5_infer_process is not None:
                         speed = getattr(getattr(state.indicf5_model, "config", None), "speed", 1.0)
-                        if state.device == "cuda":
-                            with torch.amp.autocast("cuda", dtype=torch.float16):
-                                raw_audio, _, _ = f5_infer_process(
-                                    prep_ref_audio,
-                                    prep_ref_text,
-                                    spec.text,
-                                    state.indicf5_model.ema_model,
-                                    state.indicf5_model.vocoder,
-                                    mel_spec_type="vocos",
-                                    nfe_step=INDICF5_NFE_STEPS,
-                                    speed=speed,
-                                    device=state.indicf5_model.device,
-                                )
-                        else:
-                            raw_audio, _, _ = f5_infer_process(
-                                prep_ref_audio,
-                                prep_ref_text,
+                        # Run in float32 (no float16 autocast): vocos iSTFT overflows to NaN in fp16.
+                        raw_audio, _, _ = f5_infer_process(
+                            prep_ref_audio,
+                            prep_ref_text,
+                            spec.text,
+                            state.indicf5_model.ema_model,
+                            state.indicf5_model.vocoder,
+                            mel_spec_type="vocos",
+                            nfe_step=INDICF5_NFE_STEPS,
+                            speed=speed,
+                            device=state.indicf5_model.device,
+                        )
+                        norm = _normalize_audio(raw_audio)
+                        if norm.size == 0:
+                            logger.warning("Fast F5 returned silent audio on chunk %d/%d; falling back to model().", idx, total)
+                            raw_audio = state.indicf5_model(
                                 spec.text,
-                                state.indicf5_model.ema_model,
-                                state.indicf5_model.vocoder,
-                                mel_spec_type="vocos",
-                                nfe_step=INDICF5_NFE_STEPS,
-                                speed=speed,
-                                device=state.indicf5_model.device,
+                                ref_audio_path=str(ref_24k_path),
+                                ref_text=ref_text,
                             )
+                            norm = _normalize_audio(raw_audio)
                     else:
                         raw_audio = state.indicf5_model(
                             spec.text,
                             ref_audio_path=str(ref_24k_path),
                             ref_text=ref_text,
                         )
-                    norm = _normalize_audio(raw_audio)
+                        norm = _normalize_audio(raw_audio)
                 except Exception as chunk_exc:
                     logger.warning("Skipping chunk %d/%d: %s", idx, total, chunk_exc)
                     norm = np.array([], dtype=np.float32)
